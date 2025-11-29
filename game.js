@@ -1,22 +1,34 @@
 // Canvas setup
 const canvas = document.getElementById('gameCanvas');
-const ctx = canvas.getContext('2d');
+if (!canvas) {
+    console.error('Canvas element not found!');
+}
+const ctx = canvas ? canvas.getContext('2d') : null;
+if (!ctx) {
+    console.error('Could not get 2d context!');
+}
 
 // Set canvas size
 function resizeCanvas() {
+    if (!canvas) return;
+    
     const maxWidth = Math.min(800, window.innerWidth - 40);
     const maxHeight = Math.min(600, window.innerHeight - 200);
     canvas.width = maxWidth;
     canvas.height = maxHeight;
+    
+    // Set car position
+    if (game && game.car) {
+        game.car.x = canvas.width / 2;
+        game.car.y = canvas.height / 2;
+    }
 }
-resizeCanvas();
-window.addEventListener('resize', resizeCanvas);
 
 // Game state
 const game = {
     car: {
-        x: canvas.width / 2,
-        y: canvas.height / 2,
+        x: 0, // Will be set after canvas resize
+        y: 0, // Will be set after canvas resize
         width: 40,
         height: 60,
         angle: 0, // in radians
@@ -36,7 +48,11 @@ const game = {
         gridSize: 50,
         offsetX: 0,
         offsetY: 0
-    }
+    },
+    barrels: [],
+    explosions: [],
+    gameOver: false,
+    gameOverTime: null // Timestamp when game over was triggered
 };
 
 // Keyboard controls
@@ -86,8 +102,249 @@ setupMobileButton(leftBtn, 'a');
 setupMobileButton(downBtn, 's');
 setupMobileButton(rightBtn, 'd');
 
+// Initialize barrels
+function initBarrels() {
+    if (!canvas) return;
+    
+    game.barrels = [];
+    const barrelCount = 8;
+    const barrelRadius = 18; // Circular barrels
+    
+    for (let i = 0; i < barrelCount; i++) {
+        let x, y;
+        let attempts = 0;
+        do {
+            x = Math.random() * (canvas.width - barrelRadius * 4) + barrelRadius * 2;
+            y = Math.random() * (canvas.height - barrelRadius * 4) + barrelRadius * 2;
+            attempts++;
+        } while (
+            attempts < 50 && 
+            (Math.abs(x - game.car.x) < 100 || Math.abs(y - game.car.y) < 100)
+        );
+        
+        game.barrels.push({
+            x: x,
+            y: y,
+            radius: barrelRadius,
+            exploded: false
+        });
+    }
+}
+
+// Draw barrel
+function drawBarrel(barrel) {
+    if (!ctx || barrel.exploded) return;
+    
+    ctx.save();
+    ctx.translate(barrel.x, barrel.y);
+    
+    // Barrel body (circular, red)
+    ctx.fillStyle = '#8B0000';
+    ctx.beginPath();
+    ctx.arc(0, 0, barrel.radius, 0, Math.PI * 2);
+    ctx.fill();
+    
+    // Black bands (horizontal lines on circular barrel)
+    ctx.strokeStyle = '#000000';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(0, 0, barrel.radius, 0, Math.PI * 2);
+    ctx.stroke();
+    
+    // Top and bottom bands
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(-barrel.radius, -barrel.radius * 0.3, barrel.radius * 2, 4);
+    ctx.fillRect(-barrel.radius, barrel.radius * 0.3 - 4, barrel.radius * 2, 4);
+    
+    // Explosive warning symbol (triangle on top)
+    ctx.strokeStyle = '#FFD700';
+    ctx.fillStyle = '#FFD700';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, -barrel.radius + 4);
+    ctx.lineTo(-6, -barrel.radius - 2);
+    ctx.lineTo(6, -barrel.radius - 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    
+    // Exclamation mark
+    ctx.fillStyle = '#000000';
+    ctx.fillRect(-1.5, -barrel.radius + 2, 3, 6);
+    ctx.beginPath();
+    ctx.arc(0, -barrel.radius + 10, 2, 0, Math.PI * 2);
+    ctx.fill();
+    
+    // Outline
+    ctx.strokeStyle = '#000000';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(0, 0, barrel.radius, 0, Math.PI * 2);
+    ctx.stroke();
+    
+    ctx.restore();
+}
+
+// Create explosion effect
+function createExplosion(x, y) {
+    const particleCount = 80; // Even more particles for dramatic effect
+    const particles = [];
+    
+    // Create multiple types of particles
+    for (let i = 0; i < particleCount; i++) {
+        const angle = (Math.PI * 2 * i) / particleCount + (Math.random() - 0.5) * 1.2;
+        const speed = 4 + Math.random() * 8;
+        const hue = Math.random() < 0.6 ? Math.random() * 30 : 30 + Math.random() * 30; // Orange to red
+        
+        particles.push({
+            x: x,
+            y: y,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed,
+            life: 1.0,
+            decay: 0.01 + Math.random() * 0.02, // Slower decay for longer visibility
+            size: 5 + Math.random() * 8,
+            color: `hsl(${hue}, 100%, ${50 + Math.random() * 40}%)`,
+            glow: Math.random() > 0.6 // More glowing particles
+        });
+    }
+    
+    game.explosions.push({
+        particles: particles,
+        x: x,
+        y: y,
+        radius: 0,
+        maxRadius: 100, // Even bigger explosion
+        frame: 0,
+        maxFrames: 60 // Longer duration
+    });
+}
+
+// Update explosion
+function updateExplosion(explosion) {
+    explosion.frame++;
+    
+    // Expand the explosion circle with faster initial growth
+    if (explosion.radius < explosion.maxRadius) {
+        const growthRate = explosion.frame < 10 ? 8 : 3; // Fast initial growth
+        explosion.radius = Math.min(explosion.radius + growthRate, explosion.maxRadius);
+    }
+    
+    // Update particles
+    explosion.particles = explosion.particles.filter(particle => {
+        particle.x += particle.vx;
+        particle.y += particle.vy;
+        particle.vx *= 0.96; // Slight slowdown
+        particle.vy *= 0.96;
+        particle.life -= particle.decay;
+        return particle.life > 0;
+    });
+    
+    // Keep explosion visible for a bit even after particles fade
+    return explosion.particles.length > 0 || explosion.frame < explosion.maxFrames;
+}
+
+// Draw explosion
+function drawExplosion(explosion) {
+    if (!ctx) return;
+    
+    const progress = explosion.frame / explosion.maxFrames;
+    const alpha = Math.max(0, 1 - progress * 1.2); // Fade out more gradually
+    
+    // Draw particles first (behind the main explosion)
+    explosion.particles.forEach(particle => {
+        ctx.globalAlpha = particle.life * 0.9;
+        
+        if (particle.glow) {
+            // Glowing particles with larger glow
+            const glowGradient = ctx.createRadialGradient(
+                particle.x, particle.y, 0,
+                particle.x, particle.y, particle.size * 3
+            );
+            glowGradient.addColorStop(0, particle.color);
+            glowGradient.addColorStop(0.5, particle.color.replace(')', ', 0.5)').replace('hsl', 'hsla'));
+            glowGradient.addColorStop(1, 'transparent');
+            ctx.fillStyle = glowGradient;
+            ctx.beginPath();
+            ctx.arc(particle.x, particle.y, particle.size * 3, 0, Math.PI * 2);
+            ctx.fill();
+        }
+        
+        // Particle core
+        ctx.fillStyle = particle.color;
+        ctx.beginPath();
+        ctx.arc(particle.x, particle.y, particle.size / 2, 0, Math.PI * 2);
+        ctx.fill();
+    });
+    
+    // Draw multiple expanding circles for layered effect
+    if (explosion.radius > 0 && alpha > 0) {
+        // Outer glow - bright and visible
+        const gradient1 = ctx.createRadialGradient(
+            explosion.x, explosion.y, 0,
+            explosion.x, explosion.y, explosion.radius
+        );
+        gradient1.addColorStop(0, `rgba(255, 220, 0, ${alpha * 0.8})`);
+        gradient1.addColorStop(0.3, `rgba(255, 150, 0, ${alpha * 0.6})`);
+        gradient1.addColorStop(0.6, `rgba(255, 100, 0, ${alpha * 0.4})`);
+        gradient1.addColorStop(1, `rgba(255, 50, 0, 0)`);
+        ctx.fillStyle = gradient1;
+        ctx.beginPath();
+        ctx.arc(explosion.x, explosion.y, explosion.radius, 0, Math.PI * 2);
+        ctx.fill();
+        
+        // Inner bright white/yellow core
+        const innerRadius = explosion.radius * 0.5;
+        const gradient2 = ctx.createRadialGradient(
+            explosion.x, explosion.y, 0,
+            explosion.x, explosion.y, innerRadius
+        );
+        gradient2.addColorStop(0, `rgba(255, 255, 255, ${alpha * 1.0})`);
+        gradient2.addColorStop(0.3, `rgba(255, 255, 150, ${alpha * 0.8})`);
+        gradient2.addColorStop(1, `rgba(255, 200, 0, 0)`);
+        ctx.fillStyle = gradient2;
+        ctx.beginPath();
+        ctx.arc(explosion.x, explosion.y, innerRadius, 0, Math.PI * 2);
+        ctx.fill();
+        
+        // Outer bright ring
+        ctx.strokeStyle = `rgba(255, 200, 0, ${alpha * 1.0})`;
+        ctx.lineWidth = 5;
+        ctx.beginPath();
+        ctx.arc(explosion.x, explosion.y, explosion.radius, 0, Math.PI * 2);
+        ctx.stroke();
+        
+        // Additional outer ring for more visibility
+        ctx.strokeStyle = `rgba(255, 100, 0, ${alpha * 0.6})`;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(explosion.x, explosion.y, explosion.radius * 0.8, 0, Math.PI * 2);
+        ctx.stroke();
+    }
+    
+    ctx.globalAlpha = 1.0;
+}
+
+// Collision detection between car and barrel
+function checkCollision(car, barrel) {
+    if (barrel.exploded) return false;
+    
+    // Circular collision detection
+    const carCenterX = car.x;
+    const carCenterY = car.y;
+    const carRadius = Math.max(car.width, car.height) / 2;
+    
+    const dx = carCenterX - barrel.x;
+    const dy = carCenterY - barrel.y;
+    const distance = Math.sqrt(dx * dx + dy * dy);
+    
+    return distance < (carRadius + barrel.radius);
+}
+
 // Draw background (road with grass)
 function drawBackground() {
+    if (!ctx || !canvas) return;
+    
     // Draw grass
     ctx.fillStyle = '#2d5016';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -122,6 +379,8 @@ function drawBackground() {
 
 // Draw car (top-down view)
 function drawCar() {
+    if (!ctx) return;
+    
     ctx.save();
     ctx.translate(game.car.x, game.car.y);
     ctx.rotate(game.car.angle);
@@ -135,9 +394,31 @@ function drawCar() {
     ctx.lineWidth = 2;
     ctx.strokeRect(-game.car.width / 2, -game.car.height / 2, game.car.width, game.car.height);
     
+    // FRONT INDICATOR - Bright yellow/orange front section
+    ctx.fillStyle = '#FFAA00';
+    ctx.fillRect(-game.car.width / 2, -game.car.height / 2, game.car.width, game.car.height / 3);
+    
+    // Front headlights (white/yellow circles)
+    ctx.fillStyle = '#FFFFAA';
+    ctx.beginPath();
+    ctx.arc(-game.car.width / 4, -game.car.height / 2 + 8, 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(game.car.width / 4, -game.car.height / 2 + 8, 4, 0, Math.PI * 2);
+    ctx.fill();
+    
+    // Front arrow indicator pointing forward
+    ctx.fillStyle = '#000000';
+    ctx.beginPath();
+    ctx.moveTo(0, -game.car.height / 2 - 5);
+    ctx.lineTo(-4, -game.car.height / 2 + 2);
+    ctx.lineTo(4, -game.car.height / 2 + 2);
+    ctx.closePath();
+    ctx.fill();
+    
     // Car windows (front and back)
     ctx.fillStyle = '#4a90e2';
-    ctx.fillRect(-game.car.width / 2 + 5, -game.car.height / 2 + 5, game.car.width - 10, 15);
+    ctx.fillRect(-game.car.width / 2 + 5, -game.car.height / 2 + 5, game.car.width - 10, 12);
     ctx.fillRect(-game.car.width / 2 + 5, game.car.height / 2 - 20, game.car.width - 10, 15);
     
     // Car wheels
@@ -155,6 +436,11 @@ function drawCar() {
 // Update game state
 function update() {
     const car = game.car;
+    
+    // Update explosions even when game is over
+    game.explosions = game.explosions.filter(explosion => updateExplosion(explosion));
+    
+    if (game.gameOver) return;
     
     // Handle rotation
     if (game.keys.a) {
@@ -187,26 +473,125 @@ function update() {
     // Keep car within canvas bounds
     car.x = Math.max(car.width / 2, Math.min(canvas.width - car.width / 2, car.x));
     car.y = Math.max(car.height / 2, Math.min(canvas.height - car.height / 2, car.y));
+    
+    // Check collisions with barrels
+    game.barrels.forEach(barrel => {
+        if (checkCollision(car, barrel)) {
+            barrel.exploded = true;
+            // Create multiple explosions for dramatic effect
+            createExplosion(barrel.x, barrel.y);
+            createExplosion(car.x, car.y);
+            // Add a few more smaller explosions around the impact
+            for (let i = 0; i < 3; i++) {
+                const offsetX = (Math.random() - 0.5) * 40;
+                const offsetY = (Math.random() - 0.5) * 40;
+                createExplosion(barrel.x + offsetX, barrel.y + offsetY);
+            }
+            game.gameOver = true;
+            game.gameOverTime = Date.now(); // Record when explosion happened
+        }
+    });
+}
+
+// Draw game over screen
+function drawGameOver() {
+    if (!ctx || !canvas) return;
+    
+    // Semi-transparent overlay so explosions are visible
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 48px Arial';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('BOOM!', canvas.width / 2, canvas.height / 2 - 30);
+    
+    ctx.font = '24px Arial';
+    ctx.fillText('Press R to restart', canvas.width / 2, canvas.height / 2 + 30);
 }
 
 // Main game loop
 function gameLoop() {
+    if (!ctx || !canvas) {
+        requestAnimationFrame(gameLoop);
+        return;
+    }
+    
     // Clear canvas
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     
     // Draw background
     drawBackground();
     
+    // Draw barrels
+    game.barrels.forEach(barrel => drawBarrel(barrel));
+    
     // Update game state
     update();
     
-    // Draw car
-    drawCar();
+    // Draw car (if not game over)
+    if (!game.gameOver) {
+        drawCar();
+    }
+    
+    // Draw explosions on top of everything for visibility
+    game.explosions.forEach(explosion => drawExplosion(explosion));
+    
+    // Draw game over screen only after 2 seconds
+    if (game.gameOver && game.gameOverTime) {
+        const timeSinceExplosion = Date.now() - game.gameOverTime;
+        if (timeSinceExplosion >= 2000) { // 2 seconds = 2000ms
+            drawGameOver();
+        }
+    }
     
     // Request next frame
     requestAnimationFrame(gameLoop);
 }
 
-// Start game
-gameLoop();
+// Restart game
+function restartGame() {
+    if (!canvas) return;
+    
+    game.car.x = canvas.width / 2;
+    game.car.y = canvas.height / 2;
+    game.car.angle = 0;
+    game.car.speed = 0;
+    game.gameOver = false;
+    game.gameOverTime = null;
+    game.explosions = [];
+    initBarrels();
+}
+
+// Restart on R key
+document.addEventListener('keydown', (e) => {
+    if (e.key.toLowerCase() === 'r' && game.gameOver) {
+        restartGame();
+    }
+});
+
+// Initialize game when DOM is ready
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initGame);
+} else {
+    initGame();
+}
+
+function initGame() {
+    if (!canvas || !ctx) {
+        console.error('Failed to initialize canvas');
+        return;
+    }
+    
+    // Resize canvas first to set dimensions
+    resizeCanvas();
+    window.addEventListener('resize', resizeCanvas);
+    
+    // Initialize barrels after canvas is sized
+    initBarrels();
+    
+    // Start game loop
+    gameLoop();
+}
 
