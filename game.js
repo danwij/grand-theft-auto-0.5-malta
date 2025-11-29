@@ -126,7 +126,11 @@ function initBarrels() {
             x: x,
             y: y,
             radius: barrelRadius,
-            exploded: false
+            exploded: false,
+            vx: 0, // Velocity X
+            vy: 0, // Velocity Y
+            mass: 1.0,
+            friction: 0.95 // Friction coefficient (0.95 = 5% speed loss per frame)
         });
     }
 }
@@ -217,6 +221,51 @@ function createExplosion(x, y) {
         maxRadius: 100, // Even bigger explosion
         frame: 0,
         maxFrames: 60 // Longer duration
+    });
+}
+
+// Explode a barrel and trigger chain reactions
+function explodeBarrel(barrel, sourceX, sourceY) {
+    if (barrel.exploded) return;
+    
+    barrel.exploded = true;
+    
+    // Create explosion at barrel location
+    createExplosion(barrel.x, barrel.y);
+    
+    const explosionRadius = 120; // Radius for chain explosions
+    
+    // Check if car is caught in this explosion
+    if (!game.gameOver) {
+        const car = game.car;
+        const carRadius = Math.max(car.width, car.height) / 2;
+        
+        const dx = car.x - barrel.x;
+        const dy = car.y - barrel.y;
+        const distance = Math.sqrt(dx * dx + dy * dy);
+        
+        if (distance < explosionRadius + carRadius) {
+            // Car caught in explosion!
+            createExplosion(car.x, car.y);
+            game.gameOver = true;
+            game.gameOverTime = Date.now();
+        }
+    }
+    
+    // Check for chain explosions - barrels within explosion radius
+    game.barrels.forEach(otherBarrel => {
+        if (otherBarrel.exploded || otherBarrel === barrel) return;
+        
+        const dx = otherBarrel.x - barrel.x;
+        const dy = otherBarrel.y - barrel.y;
+        const distance = Math.sqrt(dx * dx + dy * dy);
+        
+        if (distance < explosionRadius) {
+            // Chain explosion! Trigger with a slight delay for visual effect
+            setTimeout(() => {
+                explodeBarrel(otherBarrel, barrel.x, barrel.y);
+            }, 50 + Math.random() * 100); // 50-150ms delay for cascading effect
+        }
     });
 }
 
@@ -339,6 +388,105 @@ function checkCollision(car, barrel) {
     const distance = Math.sqrt(dx * dx + dy * dy);
     
     return distance < (carRadius + barrel.radius);
+}
+
+// Handle collision between car and barrel with physics
+function handleCarBarrelCollision(car, barrel) {
+    if (barrel.exploded) return;
+    
+    const carCenterX = car.x;
+    const carCenterY = car.y;
+    const carRadius = Math.max(car.width, car.height) / 2;
+    
+    const dx = barrel.x - carCenterX;
+    const dy = barrel.y - carCenterY;
+    const distance = Math.sqrt(dx * dx + dy * dy);
+    
+    if (distance < (carRadius + barrel.radius)) {
+        // Calculate car's velocity vector
+        const carVx = Math.sin(car.angle) * car.speed;
+        const carVy = -Math.cos(car.angle) * car.speed;
+        const carSpeed = Math.abs(car.speed);
+        
+        // Explosion threshold - explode if car speed is above 3.5
+        const explosionThreshold = 3.5;
+        
+        if (carSpeed > explosionThreshold) {
+            // Explode! Use chain explosion function
+            explodeBarrel(barrel, car.x, car.y);
+            
+            // Also create explosion at car location
+            createExplosion(car.x, car.y);
+            for (let i = 0; i < 3; i++) {
+                const offsetX = (Math.random() - 0.5) * 40;
+                const offsetY = (Math.random() - 0.5) * 40;
+                createExplosion(barrel.x + offsetX, barrel.y + offsetY);
+            }
+            game.gameOver = true;
+            game.gameOverTime = Date.now();
+        } else {
+            // Push the barrel instead
+            const overlap = (carRadius + barrel.radius) - distance;
+            if (overlap > 0) {
+                // Normalize collision vector
+                const nx = dx / distance;
+                const ny = dy / distance;
+                
+                // Separate the barrel from the car
+                barrel.x += nx * overlap * 0.5;
+                barrel.y += ny * overlap * 0.5;
+                
+                // Push barrel based on car's velocity
+                const pushForce = carSpeed * 0.8; // Transfer 80% of car's speed
+                barrel.vx += nx * pushForce;
+                barrel.vy += ny * pushForce;
+                
+                // Also push car back slightly
+                car.x -= nx * overlap * 0.3;
+                car.y -= ny * overlap * 0.3;
+                car.speed *= 0.7; // Slow down car when pushing
+            }
+        }
+    }
+}
+
+// Check collision between two barrels
+function checkBarrelBarrelCollision(barrel1, barrel2) {
+    if (barrel1.exploded || barrel2.exploded) return;
+    
+    const dx = barrel2.x - barrel1.x;
+    const dy = barrel2.y - barrel1.y;
+    const distance = Math.sqrt(dx * dx + dy * dy);
+    const minDistance = barrel1.radius + barrel2.radius;
+    
+    if (distance < minDistance && distance > 0) {
+        // Normalize collision vector
+        const nx = dx / distance;
+        const ny = dy / distance;
+        
+        // Separate barrels
+        const overlap = minDistance - distance;
+        const separationX = nx * overlap * 0.5;
+        const separationY = ny * overlap * 0.5;
+        
+        barrel1.x -= separationX;
+        barrel1.y -= separationY;
+        barrel2.x += separationX;
+        barrel2.y += separationY;
+        
+        // Exchange momentum (simple elastic collision)
+        const relativeVx = barrel2.vx - barrel1.vx;
+        const relativeVy = barrel2.vy - barrel1.vy;
+        const dotProduct = relativeVx * nx + relativeVy * ny;
+        
+        if (dotProduct > 0) {
+            const impulse = 2 * dotProduct / (barrel1.mass + barrel2.mass);
+            barrel1.vx += impulse * barrel2.mass * nx;
+            barrel1.vy += impulse * barrel2.mass * ny;
+            barrel2.vx -= impulse * barrel1.mass * nx;
+            barrel2.vy -= impulse * barrel1.mass * ny;
+        }
+    }
 }
 
 // Draw background (road with grass)
@@ -474,22 +622,45 @@ function update() {
     car.x = Math.max(car.width / 2, Math.min(canvas.width - car.width / 2, car.x));
     car.y = Math.max(car.height / 2, Math.min(canvas.height - car.height / 2, car.y));
     
-    // Check collisions with barrels
+    // Update barrel physics
     game.barrels.forEach(barrel => {
-        if (checkCollision(car, barrel)) {
-            barrel.exploded = true;
-            // Create multiple explosions for dramatic effect
-            createExplosion(barrel.x, barrel.y);
-            createExplosion(car.x, car.y);
-            // Add a few more smaller explosions around the impact
-            for (let i = 0; i < 3; i++) {
-                const offsetX = (Math.random() - 0.5) * 40;
-                const offsetY = (Math.random() - 0.5) * 40;
-                createExplosion(barrel.x + offsetX, barrel.y + offsetY);
-            }
-            game.gameOver = true;
-            game.gameOverTime = Date.now(); // Record when explosion happened
+        if (barrel.exploded) return;
+        
+        // Apply friction
+        barrel.vx *= barrel.friction;
+        barrel.vy *= barrel.friction;
+        
+        // Stop very small velocities
+        if (Math.abs(barrel.vx) < 0.1) barrel.vx = 0;
+        if (Math.abs(barrel.vy) < 0.1) barrel.vy = 0;
+        
+        // Update barrel position
+        barrel.x += barrel.vx;
+        barrel.y += barrel.vy;
+        
+        // Keep barrels within canvas bounds
+        barrel.x = Math.max(barrel.radius, Math.min(canvas.width - barrel.radius, barrel.x));
+        barrel.y = Math.max(barrel.radius, Math.min(canvas.height - barrel.radius, barrel.y));
+        
+        // Bounce off walls (reverse velocity)
+        if (barrel.x <= barrel.radius || barrel.x >= canvas.width - barrel.radius) {
+            barrel.vx *= -0.7; // Damping on bounce
         }
+        if (barrel.y <= barrel.radius || barrel.y >= canvas.height - barrel.radius) {
+            barrel.vy *= -0.7; // Damping on bounce
+        }
+    });
+    
+    // Check barrel-to-barrel collisions
+    for (let i = 0; i < game.barrels.length; i++) {
+        for (let j = i + 1; j < game.barrels.length; j++) {
+            checkBarrelBarrelCollision(game.barrels[i], game.barrels[j]);
+        }
+    }
+    
+    // Check collisions with barrels (with physics)
+    game.barrels.forEach(barrel => {
+        handleCarBarrelCollision(car, barrel);
     });
 }
 
