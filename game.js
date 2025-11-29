@@ -590,12 +590,14 @@ function update() {
     
     if (game.gameOver) return;
     
-    // Handle rotation
-    if (game.keys.a) {
-        car.angle -= car.rotationSpeed;
-    }
-    if (game.keys.d) {
-        car.angle += car.rotationSpeed;
+    // Handle rotation (only when moving)
+    if (Math.abs(car.speed) > 0.01) {
+        if (game.keys.a) {
+            car.angle -= car.rotationSpeed;
+        }
+        if (game.keys.d) {
+            car.angle += car.rotationSpeed;
+        }
     }
     
     // Handle acceleration/deceleration
