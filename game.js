@@ -17,18 +17,36 @@ function resizeCanvas() {
     canvas.width = maxWidth;
     canvas.height = maxHeight;
     
-    // Set car position
+    // Set car position in world coordinates (center of world)
     if (game && game.car) {
-        game.car.x = canvas.width / 2;
-        game.car.y = canvas.height / 2;
+        game.car.x = WORLD_WIDTH / 2;
+        game.car.y = WORLD_HEIGHT / 2;
+        
+        // Ensure car doesn't spawn in a house - push it out if needed
+        if (game.town && game.town.houses) {
+            game.town.houses.forEach(house => {
+                handleCarHouseCollision(game.car, house);
+            });
+        }
+        
+        // Center camera on car
+        game.camera.x = game.car.x - canvas.width / 2;
+        game.camera.y = game.car.y - canvas.height / 2;
     }
 }
+
+// World dimensions (larger than canvas)
+const WORLD_WIDTH = 3000;
+const WORLD_HEIGHT = 3000;
+
+// Camera/viewport settings
+const CAMERA_EDGE_THRESHOLD = 100; // Distance from edge to trigger scrolling
 
 // Game state
 const game = {
     car: {
-        x: 0, // Will be set after canvas resize
-        y: 0, // Will be set after canvas resize
+        x: 0, // World coordinates - will be set after canvas resize
+        y: 0, // World coordinates - will be set after canvas resize
         width: 40,
         height: 60,
         angle: 0, // in radians
@@ -44,10 +62,14 @@ const game = {
         s: false,
         d: false
     },
-    background: {
-        gridSize: 50,
-        offsetX: 0,
-        offsetY: 0
+    camera: {
+        x: 0, // Camera position in world coordinates
+        y: 0  // Camera position in world coordinates
+    },
+    town: {
+        streets: [], // Array of street segments {x1, y1, x2, y2, width, isVertical}
+        houses: [],   // Array of houses {x, y, width, height, color}
+        intersections: [] // Array of intersection points {x, y}
     },
     barrels: [],
     explosions: [],
@@ -102,45 +124,374 @@ setupMobileButton(leftBtn, 'a');
 setupMobileButton(downBtn, 's');
 setupMobileButton(rightBtn, 'd');
 
+// Generate town layout with streets and houses
+function generateTown() {
+    game.town.streets = [];
+    game.town.houses = [];
+    game.town.intersections = []; // Track intersection points
+    
+    const streetWidth = 120; // Scaled up from 80
+    const blockSize = 450; // Size of each city block (scaled up from 300)
+    const houseSize = 90; // Scaled up from 60
+    const houseSpacing = 30; // Scaled up from 20
+    
+    // Track street positions for intersection detection
+    const verticalStreets = [];
+    const horizontalStreets = [];
+    
+    // Create grid of streets
+    // Vertical streets
+    for (let x = 200; x < WORLD_WIDTH - 200; x += blockSize) {
+        verticalStreets.push(x);
+        game.town.streets.push({
+            x1: x,
+            y1: 0,
+            x2: x,
+            y2: WORLD_HEIGHT,
+            width: streetWidth,
+            isVertical: true
+        });
+    }
+    
+    // Horizontal streets
+    for (let y = 200; y < WORLD_HEIGHT - 200; y += blockSize) {
+        horizontalStreets.push(y);
+        game.town.streets.push({
+            x1: 0,
+            y1: y,
+            x2: WORLD_WIDTH,
+            y2: y,
+            width: streetWidth,
+            isVertical: false
+        });
+    }
+    
+    // Mark all intersections
+    verticalStreets.forEach(vx => {
+        horizontalStreets.forEach(hy => {
+            game.town.intersections.push({ x: vx, y: hy });
+        });
+    });
+    
+    // Place houses in blocks (between streets)
+    // Blocks are between street positions
+    for (let i = 0; i < verticalStreets.length - 1; i++) {
+        for (let j = 0; j < horizontalStreets.length - 1; j++) {
+            const blockLeft = verticalStreets[i] + streetWidth / 2;
+            const blockRight = verticalStreets[i + 1] - streetWidth / 2;
+            const blockTop = horizontalStreets[j] + streetWidth / 2;
+            const blockBottom = horizontalStreets[j + 1] - streetWidth / 2;
+            
+            const blockWidth = blockRight - blockLeft;
+            const blockHeight = blockBottom - blockTop;
+            
+            // Only place houses if block is large enough
+            if (blockWidth > houseSize && blockHeight > houseSize) {
+                // Place 2-4 houses per block
+                const houseCount = 2 + Math.floor(Math.random() * 3);
+                
+                for (let k = 0; k < houseCount; k++) {
+                    // Random position within block
+                    const houseX = blockLeft + houseSpacing + Math.random() * (blockWidth - houseSize - houseSpacing * 2);
+                    const houseY = blockTop + houseSpacing + Math.random() * (blockHeight - houseSize - houseSpacing * 2);
+                    
+                    // Random house colors
+                    const colors = ['#8B4513', '#654321', '#A0522D', '#CD853F', '#D2691E'];
+                    const color = colors[Math.floor(Math.random() * colors.length)];
+                    
+                    game.town.houses.push({
+                        x: houseX,
+                        y: houseY,
+                        width: houseSize + Math.random() * 30, // Scaled up variation
+                        height: houseSize + Math.random() * 30, // Scaled up variation
+                        color: color
+                    });
+                }
+            }
+        }
+    }
+}
+
+// Check if a barrel position overlaps with any house
+function barrelOverlapsHouse(barrelX, barrelY, barrelRadius) {
+    for (const house of game.town.houses) {
+        // House bounding box
+        const houseLeft = house.x;
+        const houseRight = house.x + house.width;
+        const houseTop = house.y;
+        const houseBottom = house.y + house.height;
+        
+        // Find the closest point on the house rectangle to the barrel center
+        const closestX = Math.max(houseLeft, Math.min(barrelX, houseRight));
+        const closestY = Math.max(houseTop, Math.min(barrelY, houseBottom));
+        
+        // Calculate distance from barrel center to closest point
+        const dx = barrelX - closestX;
+        const dy = barrelY - closestY;
+        const distance = Math.sqrt(dx * dx + dy * dy);
+        
+        // Check if barrel overlaps with house (with a small margin for safety)
+        if (distance < barrelRadius + 5) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Check if a position is outside all streets (not in the road)
+function isOutsideRoad(x, y, streetWidth) {
+    for (const street of game.town.streets) {
+        if (street.isVertical) {
+            // Vertical street
+            const streetX = street.x1;
+            const streetLeft = streetX - streetWidth / 2;
+            const streetRight = streetX + streetWidth / 2;
+            const streetTop = Math.min(street.y1, street.y2);
+            const streetBottom = Math.max(street.y1, street.y2);
+            
+            // Check if point is within street boundaries
+            if (x >= streetLeft && x <= streetRight && y >= streetTop && y <= streetBottom) {
+                return false; // Inside a street
+            }
+        } else {
+            // Horizontal street
+            const streetY = street.y1;
+            const streetTop = streetY - streetWidth / 2;
+            const streetBottom = streetY + streetWidth / 2;
+            const streetLeft = Math.min(street.x1, street.x2);
+            const streetRight = Math.max(street.x1, street.x2);
+            
+            // Check if point is within street boundaries
+            if (x >= streetLeft && x <= streetRight && y >= streetTop && y <= streetBottom) {
+                return false; // Inside a street
+            }
+        }
+    }
+    return true; // Outside all streets
+}
+
+// Check if a position is near a street (outside the road but close to it)
+function isNearStreet(x, y, streetWidth) {
+    const maxDistanceFromStreet = 80; // Maximum distance from street edge to be considered "near"
+    
+    for (const street of game.town.streets) {
+        if (street.isVertical) {
+            // Vertical street
+            const streetX = street.x1;
+            const streetLeft = streetX - streetWidth / 2;
+            const streetRight = streetX + streetWidth / 2;
+            const streetTop = Math.min(street.y1, street.y2);
+            const streetBottom = Math.max(street.y1, street.y2);
+            
+            // Check if point is near this street (horizontally aligned and close)
+            if (y >= streetTop - maxDistanceFromStreet && y <= streetBottom + maxDistanceFromStreet) {
+                // Check if outside the street but close to it
+                const distFromLeft = streetLeft - x; // Positive if barrel is to the left of street
+                const distFromRight = x - streetRight; // Positive if barrel is to the right of street
+                
+                if ((distFromLeft > 0 && distFromLeft <= maxDistanceFromStreet) ||
+                    (distFromRight > 0 && distFromRight <= maxDistanceFromStreet)) {
+                    return true;
+                }
+            }
+        } else {
+            // Horizontal street
+            const streetY = street.y1;
+            const streetTop = streetY - streetWidth / 2;
+            const streetBottom = streetY + streetWidth / 2;
+            const streetLeft = Math.min(street.x1, street.x2);
+            const streetRight = Math.max(street.x1, street.x2);
+            
+            // Check if point is near this street (vertically aligned and close)
+            if (x >= streetLeft - maxDistanceFromStreet && x <= streetRight + maxDistanceFromStreet) {
+                // Check if outside the street but close to it
+                const distFromTop = streetTop - y; // Positive if barrel is above street
+                const distFromBottom = y - streetBottom; // Positive if barrel is below street
+                
+                if ((distFromTop > 0 && distFromTop <= maxDistanceFromStreet) ||
+                    (distFromBottom > 0 && distFromBottom <= maxDistanceFromStreet)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 // Initialize barrels
 function initBarrels() {
     if (!canvas) return;
     
     game.barrels = [];
-    const barrelCount = 8;
-    const barrelRadius = 18; // Circular barrels
+    const barrelCount = 60; // More barrels since they're smaller and clustered
+    const barrelRadius = 13; // Half of previous size (27 -> 13)
+    const streetWidth = game.town.streets.length > 0 ? game.town.streets[0].width : 120;
     
-    for (let i = 0; i < barrelCount; i++) {
-        let x, y;
-        let attempts = 0;
-        do {
-            x = Math.random() * (canvas.width - barrelRadius * 4) + barrelRadius * 2;
-            y = Math.random() * (canvas.height - barrelRadius * 4) + barrelRadius * 2;
-            attempts++;
-        } while (
-            attempts < 50 && 
-            (Math.abs(x - game.car.x) < 100 || Math.abs(y - game.car.y) < 100)
+    // Place barrels in clusters near streets
+    const clustersPerStreet = 3; // Number of clusters per street segment
+    const barrelsPerCluster = 3; // Number of barrels per cluster
+    
+    // Create clusters along streets
+    for (const street of game.town.streets) {
+        // Skip intersections to avoid clutter
+        const isIntersection = game.town.intersections.some(i => 
+            (street.isVertical && Math.abs(i.x - street.x1) < 1) ||
+            (!street.isVertical && Math.abs(i.y - street.y1) < 1)
         );
         
-        game.barrels.push({
-            x: x,
-            y: y,
-            radius: barrelRadius,
-            exploded: false,
-            vx: 0, // Velocity X
-            vy: 0, // Velocity Y
-            mass: 1.0,
-            friction: 0.95 // Friction coefficient (0.95 = 5% speed loss per frame)
-        });
+        if (isIntersection) continue;
+        
+        // Determine street length and segment it
+        let streetLength, startPos, endPos;
+        if (street.isVertical) {
+            startPos = Math.min(street.y1, street.y2);
+            endPos = Math.max(street.y1, street.y2);
+            streetLength = endPos - startPos;
+        } else {
+            startPos = Math.min(street.x1, street.x2);
+            endPos = Math.max(street.x1, street.x2);
+            streetLength = endPos - startPos;
+        }
+        
+        // Create clusters along this street
+        for (let cluster = 0; cluster < clustersPerStreet; cluster++) {
+            // Random position along the street
+            const t = 0.2 + Math.random() * 0.6; // Avoid very start/end (20-80% along)
+            const clusterPos = startPos + t * streetLength;
+            
+            // Place barrels in a cluster around this position (closer together)
+            const clusterCenterX = street.isVertical ? street.x1 : clusterPos;
+            const clusterCenterY = street.isVertical ? clusterPos : street.y1;
+            const side = Math.random() < 0.5 ? -1 : 1; // Pick one side for the whole cluster
+            
+            for (let barrel = 0; barrel < barrelsPerCluster; barrel++) {
+                let x, y;
+                let attempts = 0;
+                let validPosition = false;
+                
+                do {
+                    if (street.isVertical) {
+                        // Vertical street - place outside left or right edge
+                        const offsetFromEdge = 20 + Math.random() * 40; // 20-60 pixels outside the road
+                        x = clusterCenterX + (side * (streetWidth / 2 + offsetFromEdge));
+                        // Tighter cluster spread - barrels closer together
+                        y = clusterCenterY + (Math.random() - 0.5) * 20; // Reduced from 40 to 20
+                    } else {
+                        // Horizontal street - place outside top or bottom edge
+                        const offsetFromEdge = 20 + Math.random() * 40; // 20-60 pixels outside the road
+                        x = clusterCenterX + (Math.random() - 0.5) * 20; // Reduced from 40 to 20
+                        y = clusterCenterY + (side * (streetWidth / 2 + offsetFromEdge));
+                    }
+                    
+                    attempts++;
+                    
+                    // Check if position is valid (outside road, not in house, near street)
+                    const tooCloseToCar = Math.abs(x - game.car.x) < 150 || Math.abs(y - game.car.y) < 150;
+                    const inHouse = barrelOverlapsHouse(x, y, barrelRadius);
+                    const outsideRoad = isOutsideRoad(x, y, streetWidth);
+                    const nearStreet = isNearStreet(x, y, streetWidth);
+                    
+                    validPosition = !tooCloseToCar && !inHouse && outsideRoad && nearStreet;
+                } while (attempts < 50 && !validPosition);
+                
+                // Only add barrel if we found a valid position
+                if (validPosition) {
+                    game.barrels.push({
+                        x: x,
+                        y: y,
+                        radius: barrelRadius,
+                        exploded: false,
+                        vx: 0, // Velocity X
+                        vy: 0, // Velocity Y
+                        mass: 1.0,
+                        friction: 0.95 // Friction coefficient (0.95 = 5% speed loss per frame)
+                    });
+                }
+            }
+        }
     }
+    
+    // Add some additional random barrels near streets if we didn't get enough
+    while (game.barrels.length < barrelCount) {
+        let x, y;
+        let attempts = 0;
+        let validPosition = false;
+        
+        do {
+            // Pick a random street
+            const randomStreet = game.town.streets[Math.floor(Math.random() * game.town.streets.length)];
+            
+            if (randomStreet.isVertical) {
+                const streetX = randomStreet.x1;
+                const streetTop = Math.min(randomStreet.y1, randomStreet.y2);
+                const streetBottom = Math.max(randomStreet.y1, randomStreet.y2);
+                const side = Math.random() < 0.5 ? -1 : 1;
+                const offsetFromEdge = 20 + Math.random() * 40; // Outside the road
+                x = streetX + (side * (streetWidth / 2 + offsetFromEdge));
+                y = streetTop + Math.random() * (streetBottom - streetTop);
+            } else {
+                const streetY = randomStreet.y1;
+                const streetLeft = Math.min(randomStreet.x1, randomStreet.x2);
+                const streetRight = Math.max(randomStreet.x1, randomStreet.x2);
+                const side = Math.random() < 0.5 ? -1 : 1;
+                const offsetFromEdge = 20 + Math.random() * 40; // Outside the road
+                x = streetLeft + Math.random() * (streetRight - streetLeft);
+                y = streetY + (side * (streetWidth / 2 + offsetFromEdge));
+            }
+            
+            attempts++;
+            
+            const tooCloseToCar = Math.abs(x - game.car.x) < 150 || Math.abs(y - game.car.y) < 150;
+            const inHouse = barrelOverlapsHouse(x, y, barrelRadius);
+            const outsideRoad = isOutsideRoad(x, y, streetWidth);
+            const nearStreet = isNearStreet(x, y, streetWidth);
+            
+            validPosition = !tooCloseToCar && !inHouse && outsideRoad && nearStreet;
+        } while (attempts < 100 && !validPosition);
+        
+        if (validPosition) {
+            game.barrels.push({
+                x: x,
+                y: y,
+                radius: barrelRadius,
+                exploded: false,
+                vx: 0,
+                vy: 0,
+                mass: 1.0,
+                friction: 0.95
+            });
+        } else {
+            break; // Can't find more valid positions
+        }
+    }
+}
+
+// Convert world coordinates to screen coordinates
+function worldToScreen(worldX, worldY) {
+    return {
+        x: worldX - game.camera.x,
+        y: worldY - game.camera.y
+    };
+}
+
+// Check if a world position is visible on screen
+function isVisible(worldX, worldY, radius = 0) {
+    const screen = worldToScreen(worldX, worldY);
+    return screen.x + radius >= 0 && screen.x - radius <= canvas.width &&
+           screen.y + radius >= 0 && screen.y - radius <= canvas.height;
 }
 
 // Draw barrel
 function drawBarrel(barrel) {
     if (!ctx || barrel.exploded) return;
     
+    // Only draw if visible
+    if (!isVisible(barrel.x, barrel.y, barrel.radius)) return;
+    
+    const screen = worldToScreen(barrel.x, barrel.y);
+    
     ctx.save();
-    ctx.translate(barrel.x, barrel.y);
+    ctx.translate(screen.x, screen.y);
     
     // Barrel body (circular, red)
     ctx.fillStyle = '#8B0000';
@@ -189,8 +540,8 @@ function drawBarrel(barrel) {
     ctx.restore();
 }
 
-// Create explosion effect
-function createExplosion(x, y) {
+// Create explosion effect (world coordinates)
+function createExplosion(worldX, worldY) {
     const particleCount = 80; // Even more particles for dramatic effect
     const particles = [];
     
@@ -201,8 +552,8 @@ function createExplosion(x, y) {
         const hue = Math.random() < 0.6 ? Math.random() * 30 : 30 + Math.random() * 30; // Orange to red
         
         particles.push({
-            x: x,
-            y: y,
+            x: worldX,
+            y: worldY,
             vx: Math.cos(angle) * speed,
             vy: Math.sin(angle) * speed,
             life: 1.0,
@@ -215,8 +566,8 @@ function createExplosion(x, y) {
     
     game.explosions.push({
         particles: particles,
-        x: x,
-        y: y,
+        x: worldX,
+        y: worldY,
         radius: 0,
         maxRadius: 100, // Even bigger explosion
         frame: 0,
@@ -269,7 +620,7 @@ function explodeBarrel(barrel, sourceX, sourceY) {
     });
 }
 
-// Update explosion
+// Update explosion (particles use world coordinates)
 function updateExplosion(explosion) {
     explosion.frame++;
     
@@ -279,7 +630,7 @@ function updateExplosion(explosion) {
         explosion.radius = Math.min(explosion.radius + growthRate, explosion.maxRadius);
     }
     
-    // Update particles
+    // Update particles (world coordinates)
     explosion.particles = explosion.particles.filter(particle => {
         particle.x += particle.vx;
         particle.y += particle.vy;
@@ -293,36 +644,41 @@ function updateExplosion(explosion) {
     return explosion.particles.length > 0 || explosion.frame < explosion.maxFrames;
 }
 
-// Draw explosion
+// Draw explosion (world coordinates)
 function drawExplosion(explosion) {
     if (!ctx) return;
     
+    // Only draw if visible
+    if (!isVisible(explosion.x, explosion.y, explosion.maxRadius)) return;
+    
+    const screen = worldToScreen(explosion.x, explosion.y);
     const progress = explosion.frame / explosion.maxFrames;
     const alpha = Math.max(0, 1 - progress * 1.2); // Fade out more gradually
     
     // Draw particles first (behind the main explosion)
     explosion.particles.forEach(particle => {
+        const particleScreen = worldToScreen(particle.x, particle.y);
         ctx.globalAlpha = particle.life * 0.9;
         
         if (particle.glow) {
             // Glowing particles with larger glow
             const glowGradient = ctx.createRadialGradient(
-                particle.x, particle.y, 0,
-                particle.x, particle.y, particle.size * 3
+                particleScreen.x, particleScreen.y, 0,
+                particleScreen.x, particleScreen.y, particle.size * 3
             );
             glowGradient.addColorStop(0, particle.color);
             glowGradient.addColorStop(0.5, particle.color.replace(')', ', 0.5)').replace('hsl', 'hsla'));
             glowGradient.addColorStop(1, 'transparent');
             ctx.fillStyle = glowGradient;
             ctx.beginPath();
-            ctx.arc(particle.x, particle.y, particle.size * 3, 0, Math.PI * 2);
+            ctx.arc(particleScreen.x, particleScreen.y, particle.size * 3, 0, Math.PI * 2);
             ctx.fill();
         }
         
         // Particle core
         ctx.fillStyle = particle.color;
         ctx.beginPath();
-        ctx.arc(particle.x, particle.y, particle.size / 2, 0, Math.PI * 2);
+        ctx.arc(particleScreen.x, particleScreen.y, particle.size / 2, 0, Math.PI * 2);
         ctx.fill();
     });
     
@@ -330,8 +686,8 @@ function drawExplosion(explosion) {
     if (explosion.radius > 0 && alpha > 0) {
         // Outer glow - bright and visible
         const gradient1 = ctx.createRadialGradient(
-            explosion.x, explosion.y, 0,
-            explosion.x, explosion.y, explosion.radius
+            screen.x, screen.y, 0,
+            screen.x, screen.y, explosion.radius
         );
         gradient1.addColorStop(0, `rgba(255, 220, 0, ${alpha * 0.8})`);
         gradient1.addColorStop(0.3, `rgba(255, 150, 0, ${alpha * 0.6})`);
@@ -339,35 +695,35 @@ function drawExplosion(explosion) {
         gradient1.addColorStop(1, `rgba(255, 50, 0, 0)`);
         ctx.fillStyle = gradient1;
         ctx.beginPath();
-        ctx.arc(explosion.x, explosion.y, explosion.radius, 0, Math.PI * 2);
+        ctx.arc(screen.x, screen.y, explosion.radius, 0, Math.PI * 2);
         ctx.fill();
         
         // Inner bright white/yellow core
         const innerRadius = explosion.radius * 0.5;
         const gradient2 = ctx.createRadialGradient(
-            explosion.x, explosion.y, 0,
-            explosion.x, explosion.y, innerRadius
+            screen.x, screen.y, 0,
+            screen.x, screen.y, innerRadius
         );
         gradient2.addColorStop(0, `rgba(255, 255, 255, ${alpha * 1.0})`);
         gradient2.addColorStop(0.3, `rgba(255, 255, 150, ${alpha * 0.8})`);
         gradient2.addColorStop(1, `rgba(255, 200, 0, 0)`);
         ctx.fillStyle = gradient2;
         ctx.beginPath();
-        ctx.arc(explosion.x, explosion.y, innerRadius, 0, Math.PI * 2);
+        ctx.arc(screen.x, screen.y, innerRadius, 0, Math.PI * 2);
         ctx.fill();
         
         // Outer bright ring
         ctx.strokeStyle = `rgba(255, 200, 0, ${alpha * 1.0})`;
         ctx.lineWidth = 5;
         ctx.beginPath();
-        ctx.arc(explosion.x, explosion.y, explosion.radius, 0, Math.PI * 2);
+        ctx.arc(screen.x, screen.y, explosion.radius, 0, Math.PI * 2);
         ctx.stroke();
         
         // Additional outer ring for more visibility
         ctx.strokeStyle = `rgba(255, 100, 0, ${alpha * 0.6})`;
         ctx.lineWidth = 3;
         ctx.beginPath();
-        ctx.arc(explosion.x, explosion.y, explosion.radius * 0.8, 0, Math.PI * 2);
+        ctx.arc(screen.x, screen.y, explosion.radius * 0.8, 0, Math.PI * 2);
         ctx.stroke();
     }
     
@@ -450,6 +806,70 @@ function handleCarBarrelCollision(car, barrel) {
     }
 }
 
+// Check collision between car and house (axis-aligned bounding box)
+function checkCarHouseCollision(car, house) {
+    // Use a circular approximation for the car for simpler collision
+    const carRadius = Math.max(car.width, car.height) / 2;
+    const carCenterX = car.x;
+    const carCenterY = car.y;
+    
+    // House bounding box
+    const houseLeft = house.x;
+    const houseRight = house.x + house.width;
+    const houseTop = house.y;
+    const houseBottom = house.y + house.height;
+    
+    // Find the closest point on the house rectangle to the car center
+    const closestX = Math.max(houseLeft, Math.min(carCenterX, houseRight));
+    const closestY = Math.max(houseTop, Math.min(carCenterY, houseBottom));
+    
+    // Calculate distance from car center to closest point
+    const dx = carCenterX - closestX;
+    const dy = carCenterY - closestY;
+    const distance = Math.sqrt(dx * dx + dy * dy);
+    
+    return distance < carRadius;
+}
+
+// Handle car-house collision
+function handleCarHouseCollision(car, house) {
+    if (!checkCarHouseCollision(car, house)) return;
+    
+    // Calculate collision normal
+    const carCenterX = car.x;
+    const carCenterY = car.y;
+    const houseLeft = house.x;
+    const houseRight = house.x + house.width;
+    const houseTop = house.y;
+    const houseBottom = house.y + house.height;
+    
+    // Find closest point on house
+    const closestX = Math.max(houseLeft, Math.min(carCenterX, houseRight));
+    const closestY = Math.max(houseTop, Math.min(carCenterY, houseBottom));
+    
+    const dx = carCenterX - closestX;
+    const dy = carCenterY - closestY;
+    const distance = Math.sqrt(dx * dx + dy * dy);
+    
+    if (distance === 0) return; // Avoid division by zero
+    
+    const carRadius = Math.max(car.width, car.height) / 2;
+    const overlap = carRadius - distance;
+    
+    if (overlap > 0) {
+        // Normalize collision vector
+        const nx = dx / distance;
+        const ny = dy / distance;
+        
+        // Push car out of house
+        car.x += nx * overlap;
+        car.y += ny * overlap;
+        
+        // Slow down car significantly when hitting a house
+        car.speed *= 0.3;
+    }
+}
+
 // Check collision between two barrels
 function checkBarrelBarrelCollision(barrel1, barrel2) {
     if (barrel1.exploded || barrel2.exploded) return;
@@ -489,48 +909,226 @@ function checkBarrelBarrelCollision(barrel1, barrel2) {
     }
 }
 
-// Draw background (road with grass)
+// Draw background (town with streets and houses)
 function drawBackground() {
     if (!ctx || !canvas) return;
     
-    // Draw grass
+    // Draw grass background
     ctx.fillStyle = '#2d5016';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     
-    // Draw road (center of canvas)
-    const roadWidth = 200;
-    const roadX = (canvas.width - roadWidth) / 2;
+    // Draw visible houses first (so streets appear on top)
+    game.town.houses.forEach(house => {
+        if (!isVisible(house.x, house.y, Math.max(house.width, house.height))) return;
+        
+        const screen = worldToScreen(house.x, house.y);
+        
+        // House base
+        ctx.fillStyle = house.color;
+        ctx.fillRect(screen.x, screen.y, house.width, house.height);
+        
+        // House roof (triangle)
+        ctx.fillStyle = '#8B0000';
+        ctx.beginPath();
+        ctx.moveTo(screen.x, screen.y);
+        ctx.lineTo(screen.x + house.width / 2, screen.y - house.height * 0.3);
+        ctx.lineTo(screen.x + house.width, screen.y);
+        ctx.closePath();
+        ctx.fill();
+        
+        // House door
+        ctx.fillStyle = '#654321';
+        const doorWidth = house.width * 0.2;
+        const doorHeight = house.height * 0.4;
+        ctx.fillRect(
+            screen.x + house.width / 2 - doorWidth / 2,
+            screen.y + house.height - doorHeight,
+            doorWidth,
+            doorHeight
+        );
+        
+        // House windows
+        ctx.fillStyle = '#87CEEB';
+        const windowSize = house.width * 0.15;
+        ctx.fillRect(screen.x + house.width * 0.2, screen.y + house.height * 0.2, windowSize, windowSize);
+        ctx.fillRect(screen.x + house.width * 0.7, screen.y + house.height * 0.2, windowSize, windowSize);
+        
+        // Window frames
+        ctx.strokeStyle = '#654321';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(screen.x + house.width * 0.2, screen.y + house.height * 0.2, windowSize, windowSize);
+        ctx.strokeRect(screen.x + house.width * 0.7, screen.y + house.height * 0.2, windowSize, windowSize);
+        
+        // House outline
+        ctx.strokeStyle = '#000000';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(screen.x, screen.y, house.width, house.height);
+    });
     
-    ctx.fillStyle = '#333333';
-    ctx.fillRect(roadX, 0, roadWidth, canvas.height);
+    // Draw streets first
+    game.town.streets.forEach(street => {
+        // Check if street is visible (account for street width)
+        const halfWidth = street.width / 2;
+        let minX, maxX, minY, maxY;
+        
+        if (street.isVertical) {
+            // Vertical street - expand horizontally by half width
+            minX = Math.min(street.x1, street.x2) - halfWidth;
+            maxX = Math.max(street.x1, street.x2) + halfWidth;
+            minY = Math.min(street.y1, street.y2);
+            maxY = Math.max(street.y1, street.y2);
+        } else {
+            // Horizontal street - expand vertically by half width
+            minX = Math.min(street.x1, street.x2);
+            maxX = Math.max(street.x1, street.x2);
+            minY = Math.min(street.y1, street.y2) - halfWidth;
+            maxY = Math.max(street.y1, street.y2) + halfWidth;
+        }
+        
+        if (maxX < game.camera.x || minX > game.camera.x + canvas.width ||
+            maxY < game.camera.y || minY > game.camera.y + canvas.height) {
+            return; // Street not visible
+        }
+        
+        const screen1 = worldToScreen(street.x1, street.y1);
+        const screen2 = worldToScreen(street.x2, street.y2);
+        
+        // Draw street (asphalt)
+        ctx.fillStyle = '#333333';
+        if (street.isVertical) {
+            // Vertical street
+            ctx.fillRect(
+                screen1.x - street.width / 2,
+                Math.min(screen1.y, screen2.y),
+                street.width,
+                Math.abs(screen2.y - screen1.y)
+            );
+        } else {
+            // Horizontal street
+            ctx.fillRect(
+                Math.min(screen1.x, screen2.x),
+                screen1.y - street.width / 2,
+                Math.abs(screen2.x - screen1.x),
+                street.width
+            );
+        }
+        
+        // Draw road markings (center line) - skip intersections
+        ctx.strokeStyle = '#ffff00';
+        ctx.lineWidth = 3;
+        ctx.setLineDash([20, 20]);
+        
+        if (street.isVertical) {
+            // Draw center line in segments, skipping intersections
+            const intersectionsOnStreet = game.town.intersections
+                .filter(i => Math.abs(i.x - street.x1) < 1)
+                .map(i => worldToScreen(i.x, i.y).y)
+                .sort((a, b) => a - b);
+            
+            let startY = Math.min(screen1.y, screen2.y);
+            for (let i = 0; i <= intersectionsOnStreet.length; i++) {
+                const endY = i < intersectionsOnStreet.length 
+                    ? intersectionsOnStreet[i] - street.width / 2
+                    : Math.max(screen1.y, screen2.y);
+                
+                if (endY > startY + 10) {
+                    ctx.beginPath();
+                    ctx.moveTo(screen1.x, startY);
+                    ctx.lineTo(screen1.x, endY);
+                    ctx.stroke();
+                }
+                
+                if (i < intersectionsOnStreet.length) {
+                    startY = intersectionsOnStreet[i] + street.width / 2;
+                }
+            }
+        } else {
+            // Draw center line in segments, skipping intersections
+            const intersectionsOnStreet = game.town.intersections
+                .filter(i => Math.abs(i.y - street.y1) < 1)
+                .map(i => worldToScreen(i.x, i.y).x)
+                .sort((a, b) => a - b);
+            
+            let startX = Math.min(screen1.x, screen2.x);
+            for (let i = 0; i <= intersectionsOnStreet.length; i++) {
+                const endX = i < intersectionsOnStreet.length 
+                    ? intersectionsOnStreet[i] - street.width / 2
+                    : Math.max(screen1.x, screen2.x);
+                
+                if (endX > startX + 10) {
+                    ctx.beginPath();
+                    ctx.moveTo(startX, screen1.y);
+                    ctx.lineTo(endX, screen1.y);
+                    ctx.stroke();
+                }
+                
+                if (i < intersectionsOnStreet.length) {
+                    startX = intersectionsOnStreet[i] + street.width / 2;
+                }
+            }
+        }
+        
+        ctx.setLineDash([]);
+        
+        // Draw road edges
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        if (street.isVertical) {
+            // Vertical street edges
+            ctx.beginPath();
+            ctx.moveTo(screen1.x - street.width / 2, Math.min(screen1.y, screen2.y));
+            ctx.lineTo(screen1.x - street.width / 2, Math.max(screen1.y, screen2.y));
+            ctx.moveTo(screen1.x + street.width / 2, Math.min(screen1.y, screen2.y));
+            ctx.lineTo(screen1.x + street.width / 2, Math.max(screen1.y, screen2.y));
+            ctx.stroke();
+        } else {
+            // Horizontal street edges
+            ctx.beginPath();
+            ctx.moveTo(Math.min(screen1.x, screen2.x), screen1.y - street.width / 2);
+            ctx.lineTo(Math.max(screen1.x, screen2.x), screen1.y - street.width / 2);
+            ctx.moveTo(Math.min(screen1.x, screen2.x), screen1.y + street.width / 2);
+            ctx.lineTo(Math.max(screen1.x, screen2.x), screen1.y + street.width / 2);
+            ctx.stroke();
+        }
+    });
     
-    // Draw road markings (dashed center line)
-    ctx.strokeStyle = '#ffff00';
-    ctx.lineWidth = 3;
-    ctx.setLineDash([20, 20]);
-    ctx.beginPath();
-    ctx.moveTo(canvas.width / 2, 0);
-    ctx.lineTo(canvas.width / 2, canvas.height);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    
-    // Draw road edges
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(roadX, 0);
-    ctx.lineTo(roadX, canvas.height);
-    ctx.moveTo(roadX + roadWidth, 0);
-    ctx.lineTo(roadX + roadWidth, canvas.height);
-    ctx.stroke();
+    // Draw intersections on top to clean up the crossing
+    game.town.intersections.forEach(intersection => {
+        if (!isVisible(intersection.x, intersection.y, 50)) return;
+        
+        const screen = worldToScreen(intersection.x, intersection.y);
+        // Get street width from first street (all streets have same width)
+        const streetWidth = game.town.streets.length > 0 ? game.town.streets[0].width : 120;
+        
+        // Draw intersection as a clean square (covers the crossing)
+        ctx.fillStyle = '#333333';
+        ctx.fillRect(
+            screen.x - streetWidth / 2,
+            screen.y - streetWidth / 2,
+            streetWidth,
+            streetWidth
+        );
+        
+        // Draw intersection border
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(
+            screen.x - streetWidth / 2,
+            screen.y - streetWidth / 2,
+            streetWidth,
+            streetWidth
+        );
+    });
 }
 
 // Draw car (top-down view)
 function drawCar() {
     if (!ctx) return;
     
+    const screen = worldToScreen(game.car.x, game.car.y);
+    
     ctx.save();
-    ctx.translate(game.car.x, game.car.y);
+    ctx.translate(screen.x, screen.y);
     ctx.rotate(game.car.angle);
     
     // Car body
@@ -581,6 +1179,49 @@ function drawCar() {
     ctx.restore();
 }
 
+// Update camera based on car position
+function updateCamera() {
+    if (!canvas) return;
+    
+    const car = game.car;
+    const carScreenX = car.x - game.camera.x;
+    const carScreenY = car.y - game.camera.y;
+    
+    // Calculate desired camera position (centered on car)
+    let desiredCameraX = car.x - canvas.width / 2;
+    let desiredCameraY = car.y - canvas.height / 2;
+    
+    // Check if car is near edges and adjust camera accordingly
+    const edgeThreshold = CAMERA_EDGE_THRESHOLD;
+    const scrollSpeed = 3; // How fast camera scrolls
+    
+    // Horizontal scrolling
+    if (carScreenX < edgeThreshold) {
+        // Car near left edge, scroll left
+        desiredCameraX = car.x - edgeThreshold;
+    } else if (carScreenX > canvas.width - edgeThreshold) {
+        // Car near right edge, scroll right
+        desiredCameraX = car.x - (canvas.width - edgeThreshold);
+    }
+    
+    // Vertical scrolling
+    if (carScreenY < edgeThreshold) {
+        // Car near top edge, scroll up
+        desiredCameraY = car.y - edgeThreshold;
+    } else if (carScreenY > canvas.height - edgeThreshold) {
+        // Car near bottom edge, scroll down
+        desiredCameraY = car.y - (canvas.height - edgeThreshold);
+    }
+    
+    // Smoothly move camera towards desired position
+    game.camera.x += (desiredCameraX - game.camera.x) * 0.1;
+    game.camera.y += (desiredCameraY - game.camera.y) * 0.1;
+    
+    // Clamp camera to world bounds
+    game.camera.x = Math.max(0, Math.min(WORLD_WIDTH - canvas.width, game.camera.x));
+    game.camera.y = Math.max(0, Math.min(WORLD_HEIGHT - canvas.height, game.camera.y));
+}
+
 // Update game state
 function update() {
     const car = game.car;
@@ -614,15 +1255,42 @@ function update() {
         }
     }
     
-    // Move car based on angle and speed
+    // Move car based on angle and speed (world coordinates)
     if (Math.abs(car.speed) > 0.01) {
-        car.x += Math.sin(car.angle) * car.speed;
-        car.y -= Math.cos(car.angle) * car.speed;
+        const newX = car.x + Math.sin(car.angle) * car.speed;
+        const newY = car.y - Math.cos(car.angle) * car.speed;
+        
+        // Check collision with houses before moving
+        let canMove = true;
+        const tempCar = { ...car, x: newX, y: newY };
+        
+        for (const house of game.town.houses) {
+            if (checkCarHouseCollision(tempCar, house)) {
+                canMove = false;
+                // Handle collision with current position
+                handleCarHouseCollision(car, house);
+                break;
+            }
+        }
+        
+        // Only move if no collision
+        if (canMove) {
+            car.x = newX;
+            car.y = newY;
+        }
     }
     
-    // Keep car within canvas bounds
-    car.x = Math.max(car.width / 2, Math.min(canvas.width - car.width / 2, car.x));
-    car.y = Math.max(car.height / 2, Math.min(canvas.height - car.height / 2, car.y));
+    // Keep car within world bounds
+    car.x = Math.max(car.width / 2, Math.min(WORLD_WIDTH - car.width / 2, car.x));
+    car.y = Math.max(car.height / 2, Math.min(WORLD_HEIGHT - car.height / 2, car.y));
+    
+    // Check collisions with houses (in case car is already inside one)
+    game.town.houses.forEach(house => {
+        handleCarHouseCollision(car, house);
+    });
+    
+    // Update camera
+    updateCamera();
     
     // Update barrel physics
     game.barrels.forEach(barrel => {
@@ -636,19 +1304,19 @@ function update() {
         if (Math.abs(barrel.vx) < 0.1) barrel.vx = 0;
         if (Math.abs(barrel.vy) < 0.1) barrel.vy = 0;
         
-        // Update barrel position
+        // Update barrel position (world coordinates)
         barrel.x += barrel.vx;
         barrel.y += barrel.vy;
         
-        // Keep barrels within canvas bounds
-        barrel.x = Math.max(barrel.radius, Math.min(canvas.width - barrel.radius, barrel.x));
-        barrel.y = Math.max(barrel.radius, Math.min(canvas.height - barrel.radius, barrel.y));
+        // Keep barrels within world bounds
+        barrel.x = Math.max(barrel.radius, Math.min(WORLD_WIDTH - barrel.radius, barrel.x));
+        barrel.y = Math.max(barrel.radius, Math.min(WORLD_HEIGHT - barrel.radius, barrel.y));
         
         // Bounce off walls (reverse velocity)
-        if (barrel.x <= barrel.radius || barrel.x >= canvas.width - barrel.radius) {
+        if (barrel.x <= barrel.radius || barrel.x >= WORLD_WIDTH - barrel.radius) {
             barrel.vx *= -0.7; // Damping on bounce
         }
-        if (barrel.y <= barrel.radius || barrel.y >= canvas.height - barrel.radius) {
+        if (barrel.y <= barrel.radius || barrel.y >= WORLD_HEIGHT - barrel.radius) {
             barrel.vy *= -0.7; // Damping on bounce
         }
     });
@@ -727,10 +1395,18 @@ function gameLoop() {
 function restartGame() {
     if (!canvas) return;
     
-    game.car.x = canvas.width / 2;
-    game.car.y = canvas.height / 2;
+    game.car.x = WORLD_WIDTH / 2;
+    game.car.y = WORLD_HEIGHT / 2;
     game.car.angle = 0;
     game.car.speed = 0;
+    
+    // Ensure car doesn't spawn in a house - push it out if needed
+    game.town.houses.forEach(house => {
+        handleCarHouseCollision(game.car, house);
+    });
+    
+    game.camera.x = game.car.x - canvas.width / 2;
+    game.camera.y = game.car.y - canvas.height / 2;
     game.gameOver = false;
     game.gameOverTime = null;
     game.explosions = [];
@@ -760,6 +1436,9 @@ function initGame() {
     // Resize canvas first to set dimensions
     resizeCanvas();
     window.addEventListener('resize', resizeCanvas);
+    
+    // Generate town layout
+    generateTown();
     
     // Initialize barrels after canvas is sized
     initBarrels();
