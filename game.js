@@ -54,13 +54,17 @@ const game = {
         maxSpeed: 5,
         acceleration: 0.2,
         deceleration: 0.1,
-        rotationSpeed: 0.05
+        rotationSpeed: 0.05,
+        vx: 0, // Velocity X component (for drifting)
+        vy: 0, // Velocity Y component (for drifting)
+        traction: 0.15 // How quickly velocity aligns with car angle (lower = more drift)
     },
     keys: {
         w: false,
         a: false,
         s: false,
-        d: false
+        d: false,
+        space: false
     },
     camera: {
         x: 0, // Camera position in world coordinates
@@ -84,6 +88,10 @@ document.addEventListener('keydown', (e) => {
     if (key === 'a' || key === 'arrowleft') game.keys.a = true;
     if (key === 's' || key === 'arrowdown') game.keys.s = true;
     if (key === 'd' || key === 'arrowright') game.keys.d = true;
+    if (e.key === ' ') {
+        e.preventDefault(); // Prevent page scroll
+        game.keys.space = true;
+    }
 });
 
 document.addEventListener('keyup', (e) => {
@@ -92,6 +100,9 @@ document.addEventListener('keyup', (e) => {
     if (key === 'a' || key === 'arrowleft') game.keys.a = false;
     if (key === 's' || key === 'arrowdown') game.keys.s = false;
     if (key === 'd' || key === 'arrowright') game.keys.d = false;
+    if (e.key === ' ') {
+        game.keys.space = false;
+    }
 });
 
 // Mobile controls
@@ -1233,32 +1244,162 @@ function update() {
     
     // Handle rotation (only when moving)
     if (Math.abs(car.speed) > 0.01) {
+        // Increase rotation speed when handbrake is active for better drifting
+        // But not too much to prevent over-spinning
+        const baseRotationSpeed = car.rotationSpeed;
+        let rotationSpeed = baseRotationSpeed;
+        
+        const isTurning = game.keys.a || game.keys.d;
+        const isDrifting = game.keys.space && isTurning && car.speed > 0.5;
+        
+        if (game.keys.space) {
+            if (isDrifting) {
+                // Moderate rotation increase during drift - allows car to rotate
+                // while velocity maintains direction (creating slip angle)
+                const speedFactor = Math.min(car.speed / car.maxSpeed, 1.0);
+                rotationSpeed = baseRotationSpeed * (1.8 + 0.7 * speedFactor); // 1.8x to 2.5x
+            } else {
+                // Just handbrake, not drifting - slight rotation increase
+                rotationSpeed = baseRotationSpeed * 1.3;
+            }
+        }
+        
         if (game.keys.a) {
-            car.angle -= car.rotationSpeed;
+            car.angle -= rotationSpeed;
         }
         if (game.keys.d) {
-            car.angle += car.rotationSpeed;
+            car.angle += rotationSpeed;
         }
     }
     
-    // Handle acceleration/deceleration
+    // Calculate forward direction based on car angle
+    const forwardVx = Math.sin(car.angle);
+    const forwardVy = -Math.cos(car.angle);
+    
+    // Get current velocity magnitude
+    const currentSpeed = Math.sqrt(car.vx * car.vx + car.vy * car.vy);
+    
+    // Determine desired direction based on input
+    let desiredVx, desiredVy;
     if (game.keys.w) {
-        car.speed = Math.min(car.speed + car.acceleration, car.maxSpeed);
+        // Moving forward
+        desiredVx = forwardVx;
+        desiredVy = forwardVy;
     } else if (game.keys.s) {
-        car.speed = Math.max(car.speed - car.acceleration, -car.maxSpeed);
+        // Moving backward
+        desiredVx = -forwardVx;
+        desiredVy = -forwardVy;
     } else {
-        // Natural deceleration
-        if (car.speed > 0) {
-            car.speed = Math.max(0, car.speed - car.deceleration);
-        } else if (car.speed < 0) {
-            car.speed = Math.min(0, car.speed + car.deceleration);
+        // No input - determine from current velocity direction
+        if (currentSpeed > 0.01) {
+            desiredVx = car.vx / currentSpeed;
+            desiredVy = car.vy / currentSpeed;
+            // Check if we're moving more backward than forward relative to car
+            const dotProduct = desiredVx * forwardVx + desiredVy * forwardVy;
+            if (dotProduct < 0) {
+                // Moving backward, so desired direction is backward
+                desiredVx = -forwardVx;
+                desiredVy = -forwardVy;
+            } else {
+                // Moving forward
+                desiredVx = forwardVx;
+                desiredVy = forwardVy;
+            }
+        } else {
+            desiredVx = forwardVx;
+            desiredVy = forwardVy;
         }
     }
     
-    // Move car based on angle and speed (world coordinates)
-    if (Math.abs(car.speed) > 0.01) {
-        const newX = car.x + Math.sin(car.angle) * car.speed;
-        const newY = car.y - Math.cos(car.angle) * car.speed;
+    // Apply acceleration force directly to velocity when keys are pressed
+    if (game.keys.w) {
+        // Accelerate forward
+        car.vx += forwardVx * car.acceleration;
+        car.vy += forwardVy * car.acceleration;
+    } else if (game.keys.s) {
+        // Accelerate backward
+        car.vx -= forwardVx * car.acceleration;
+        car.vy -= forwardVy * car.acceleration;
+    }
+    
+    // Update car.speed for tracking (based on actual velocity)
+    car.speed = Math.sqrt(car.vx * car.vx + car.vy * car.vy);
+    
+    // REAL DRIFT PHYSICS: Drifting is about oversteer and slip angle
+    // The car rotates while velocity maintains direction, creating sideways slide
+    const updatedSpeed = Math.sqrt(car.vx * car.vx + car.vy * car.vy);
+    const isTurning = game.keys.a || game.keys.d;
+    const isDrifting = game.keys.space && isTurning && updatedSpeed > 0.5;
+    
+    if (updatedSpeed > 0.01) {
+        const currentVx = car.vx / updatedSpeed;
+        const currentVy = car.vy / updatedSpeed;
+        
+        // Determine traction - this controls how quickly velocity aligns with car direction
+        let currentTraction = car.traction;
+        
+        if (game.keys.space) {
+            if (isDrifting) {
+                // When drifting: very low traction allows velocity to maintain direction
+                // while car rotates, creating the slip angle (sideways slide)
+                // Speed-dependent: faster = less traction = more dramatic drift
+                const speedFactor = Math.min(updatedSpeed / car.maxSpeed, 1.0);
+                currentTraction = 0.02 * (1 - speedFactor * 0.5); // 0.01 to 0.02 based on speed
+            } else {
+                // Handbrake but not turning - still low traction
+                currentTraction = 0.08;
+                // Apply some deceleration
+                car.vx *= 0.995;
+                car.vy *= 0.995;
+            }
+        }
+        
+        // Gradually align velocity with desired direction (traction effect)
+        // Low traction = velocity maintains direction while car rotates = drift
+        const newVx = (currentVx * (1 - currentTraction) + desiredVx * currentTraction);
+        const newVy = (currentVy * (1 - currentTraction) + desiredVy * currentTraction);
+        
+        // Normalize and scale by current speed
+        const newSpeed = Math.sqrt(newVx * newVx + newVy * newVy);
+        if (newSpeed > 0.01) {
+            car.vx = (newVx / newSpeed) * updatedSpeed;
+            car.vy = (newVy / newSpeed) * updatedSpeed;
+        }
+    }
+    
+    // Apply friction - maintain speed during drift
+    const friction = game.keys.space && isDrifting ? 0.99 : (game.keys.space ? 0.97 : 0.98);
+    car.vx *= friction;
+    car.vy *= friction;
+    
+    // Stop very small velocities
+    if (Math.abs(car.vx) < 0.05) car.vx = 0;
+    if (Math.abs(car.vy) < 0.05) car.vy = 0;
+    
+    // Clamp velocity to max speed
+    const finalSpeed = Math.sqrt(car.vx * car.vx + car.vy * car.vy);
+    if (finalSpeed > car.maxSpeed) {
+        car.vx = (car.vx / finalSpeed) * car.maxSpeed;
+        car.vy = (car.vy / finalSpeed) * car.maxSpeed;
+    }
+    
+    // Apply natural deceleration when not accelerating
+    if (!game.keys.w && !game.keys.s) {
+        const speed = Math.sqrt(car.vx * car.vx + car.vy * car.vy);
+        if (speed > 0.01) {
+            const decelFactor = 1 - (car.deceleration / speed);
+            car.vx *= Math.max(0, decelFactor);
+            car.vy *= Math.max(0, decelFactor);
+        }
+    }
+    
+    // Update car.speed for display/other uses (based on actual velocity)
+    car.speed = Math.sqrt(car.vx * car.vx + car.vy * car.vy);
+    
+    // Move car based on velocity (world coordinates)
+    if (Math.abs(car.vx) > 0.01 || Math.abs(car.vy) > 0.01) {
+        const newX = car.x + car.vx;
+        const newY = car.y + car.vy;
         
         // Check collision with houses before moving
         let canMove = true;
@@ -1269,6 +1410,9 @@ function update() {
                 canMove = false;
                 // Handle collision with current position
                 handleCarHouseCollision(car, house);
+                // Bounce off house (reverse velocity)
+                car.vx *= -0.5;
+                car.vy *= -0.5;
                 break;
             }
         }
@@ -1399,6 +1543,8 @@ function restartGame() {
     game.car.y = WORLD_HEIGHT / 2;
     game.car.angle = 0;
     game.car.speed = 0;
+    game.car.vx = 0;
+    game.car.vy = 0;
     
     // Ensure car doesn't spawn in a house - push it out if needed
     game.town.houses.forEach(house => {
