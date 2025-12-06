@@ -78,7 +78,14 @@ const game = {
     barrels: [],
     explosions: [],
     gameOver: false,
-    gameOverTime: null // Timestamp when game over was triggered
+    gameOverTime: null, // Timestamp when game over was triggered
+    gameWon: false,
+    gameWonTime: null, // Timestamp when game was won
+    gameStarted: false, // Whether the game has started (after pressing R)
+    checkpoints: [], // Array of checkpoint positions {x, y, radius, passed}
+    currentCheckpointIndex: 0, // Index of the current active checkpoint
+    startTime: null, // Timestamp when game started
+    totalCheckpoints: 5 // Total number of checkpoints
 };
 
 // Keyboard controls
@@ -327,6 +334,350 @@ function isNearStreet(x, y, streetWidth) {
         }
     }
     return false;
+}
+
+// Initialize checkpoints - place them on streets/intersections
+function initCheckpoints() {
+    if (!canvas) return;
+    
+    game.checkpoints = [];
+    game.currentCheckpointIndex = 0;
+    
+    const checkpointRadius = 50;
+    const streetWidth = game.town.streets.length > 0 ? game.town.streets[0].width : 120;
+    
+    // Use intersections as checkpoint locations (they're on streets)
+    const availableIntersections = [...game.town.intersections];
+    
+    // Shuffle and pick random intersections for checkpoints
+    for (let i = availableIntersections.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [availableIntersections[i], availableIntersections[j]] = [availableIntersections[j], availableIntersections[i]];
+    }
+    
+    // Select checkpoints, ensuring they're not too close to car start position
+    const carStartX = WORLD_WIDTH / 2;
+    const carStartY = WORLD_HEIGHT / 2;
+    const minDistanceFromStart = 200;
+    
+    let checkpointsAdded = 0;
+    for (const intersection of availableIntersections) {
+        if (checkpointsAdded >= game.totalCheckpoints) break;
+        
+        // Check distance from car start
+        const dx = intersection.x - carStartX;
+        const dy = intersection.y - carStartY;
+        const distance = Math.sqrt(dx * dx + dy * dy);
+        
+        if (distance >= minDistanceFromStart) {
+            // Check that checkpoint doesn't overlap with houses
+            let tooCloseToHouse = false;
+            for (const house of game.town.houses) {
+                const houseCenterX = house.x + house.width / 2;
+                const houseCenterY = house.y + house.height / 2;
+                const houseDx = intersection.x - houseCenterX;
+                const houseDy = intersection.y - houseCenterY;
+                const houseDistance = Math.sqrt(houseDx * houseDx + houseDy * houseDy);
+                
+                if (houseDistance < checkpointRadius + Math.max(house.width, house.height) / 2 + 20) {
+                    tooCloseToHouse = true;
+                    break;
+                }
+            }
+            
+            if (!tooCloseToHouse) {
+                game.checkpoints.push({
+                    x: intersection.x,
+                    y: intersection.y,
+                    radius: checkpointRadius,
+                    passed: false
+                });
+                checkpointsAdded++;
+            }
+        }
+    }
+    
+    // If we didn't get enough checkpoints, add some on street segments
+    while (checkpointsAdded < game.totalCheckpoints) {
+        const randomStreet = game.town.streets[Math.floor(Math.random() * game.town.streets.length)];
+        
+        let x, y;
+        if (randomStreet.isVertical) {
+            x = randomStreet.x1;
+            const startY = Math.min(randomStreet.y1, randomStreet.y2);
+            const endY = Math.max(randomStreet.y1, randomStreet.y2);
+            y = startY + Math.random() * (endY - startY);
+        } else {
+            y = randomStreet.y1;
+            const startX = Math.min(randomStreet.x1, randomStreet.x2);
+            const endX = Math.max(randomStreet.x1, randomStreet.x2);
+            x = startX + Math.random() * (endX - startX);
+        }
+        
+        // Check distance from car start
+        const dx = x - carStartX;
+        const dy = y - carStartY;
+        const distance = Math.sqrt(dx * dx + dy * dy);
+        
+        if (distance >= minDistanceFromStart) {
+            // Check that checkpoint doesn't overlap with houses
+            let tooCloseToHouse = false;
+            for (const house of game.town.houses) {
+                const houseCenterX = house.x + house.width / 2;
+                const houseCenterY = house.y + house.height / 2;
+                const houseDx = x - houseCenterX;
+                const houseDy = y - houseCenterY;
+                const houseDistance = Math.sqrt(houseDx * houseDx + houseDy * houseDy);
+                
+                if (houseDistance < checkpointRadius + Math.max(house.width, house.height) / 2 + 20) {
+                    tooCloseToHouse = true;
+                    break;
+                }
+            }
+            
+            if (!tooCloseToHouse) {
+                game.checkpoints.push({
+                    x: x,
+                    y: y,
+                    radius: checkpointRadius,
+                    passed: false
+                });
+                checkpointsAdded++;
+            }
+        }
+    }
+}
+
+// Check if car has passed through a checkpoint
+function checkCheckpointCollision(car, checkpoint) {
+    if (checkpoint.passed) return false;
+    
+    const carCenterX = car.x;
+    const carCenterY = car.y;
+    const carRadius = Math.max(car.width, car.height) / 2;
+    
+    const dx = carCenterX - checkpoint.x;
+    const dy = carCenterY - checkpoint.y;
+    const distance = Math.sqrt(dx * dx + dy * dy);
+    
+    return distance < (carRadius + checkpoint.radius);
+}
+
+// Draw checkpoint
+function drawCheckpoint(checkpoint) {
+    if (!ctx || checkpoint.passed) return;
+    
+    // Only draw if visible
+    if (!isVisible(checkpoint.x, checkpoint.y, checkpoint.radius)) return;
+    
+    const screen = worldToScreen(checkpoint.x, checkpoint.y);
+    
+    ctx.save();
+    
+    // Draw outer ring (pulsing effect)
+    const pulse = Math.sin(Date.now() / 200) * 0.3 + 0.7; // Pulse between 0.4 and 1.0
+    ctx.strokeStyle = `rgba(0, 255, 0, ${pulse})`;
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(screen.x, screen.y, checkpoint.radius, 0, Math.PI * 2);
+    ctx.stroke();
+    
+    // Draw inner circle
+    ctx.fillStyle = 'rgba(0, 255, 0, 0.3)';
+    ctx.beginPath();
+    ctx.arc(screen.x, screen.y, checkpoint.radius * 0.7, 0, Math.PI * 2);
+    ctx.fill();
+    
+    // Draw center marker
+    ctx.fillStyle = '#00FF00';
+    ctx.beginPath();
+    ctx.arc(screen.x, screen.y, 8, 0, Math.PI * 2);
+    ctx.fill();
+    
+    // Draw checkpoint number (if it's the current one)
+    const checkpointNum = game.checkpoints.indexOf(checkpoint) + 1;
+    if (checkpointNum === game.currentCheckpointIndex + 1) {
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = 'bold 20px Arial';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(checkpointNum.toString(), screen.x, screen.y);
+    }
+    
+    ctx.restore();
+}
+
+// Calculate edge indicator position for off-screen checkpoint
+function getCheckpointIndicatorPosition(checkpoint) {
+    if (!canvas || !checkpoint) return null;
+    
+    // Check if checkpoint is visible
+    if (isVisible(checkpoint.x, checkpoint.y, checkpoint.radius)) {
+        return null; // Checkpoint is visible, no indicator needed
+    }
+    
+    // Convert checkpoint to screen coordinates
+    const screen = worldToScreen(checkpoint.x, checkpoint.y);
+    
+    // Calculate direction from center of screen to checkpoint
+    const centerX = canvas.width / 2;
+    const centerY = canvas.height / 2;
+    const dx = screen.x - centerX;
+    const dy = screen.y - centerY;
+    const angle = Math.atan2(dy, dx);
+    
+    // Calculate intersection point with screen edge
+    const margin = 30; // Distance from edge
+    const leftEdge = margin;
+    const rightEdge = canvas.width - margin;
+    const topEdge = margin;
+    const bottomEdge = canvas.height - margin;
+    
+    // Calculate where the ray from center intersects the screen edges
+    const cosAngle = Math.cos(angle);
+    const sinAngle = Math.sin(angle);
+    
+    let edgeX, edgeY;
+    
+    // Calculate intersection distances to each edge
+    let tLeft = Infinity, tRight = Infinity, tTop = Infinity, tBottom = Infinity;
+    
+    if (cosAngle > 0.001) {
+        tRight = (rightEdge - centerX) / cosAngle;
+    } else if (cosAngle < -0.001) {
+        tLeft = (leftEdge - centerX) / cosAngle;
+    }
+    
+    if (sinAngle > 0.001) {
+        tBottom = (bottomEdge - centerY) / sinAngle;
+    } else if (sinAngle < -0.001) {
+        tTop = (topEdge - centerY) / sinAngle;
+    }
+    
+    // Find the smallest positive t (closest intersection)
+    const t = Math.min(
+        tLeft > 0 ? tLeft : Infinity,
+        tRight > 0 ? tRight : Infinity,
+        tTop > 0 ? tTop : Infinity,
+        tBottom > 0 ? tBottom : Infinity
+    );
+    
+    // Calculate intersection point
+    edgeX = centerX + cosAngle * t;
+    edgeY = centerY + sinAngle * t;
+    
+    // Clamp to screen bounds
+    edgeX = Math.max(leftEdge, Math.min(rightEdge, edgeX));
+    edgeY = Math.max(topEdge, Math.min(bottomEdge, edgeY));
+    
+    return {
+        x: edgeX,
+        y: edgeY,
+        angle: angle
+    };
+}
+
+// Draw checkpoint indicator arrow at edge of screen
+function drawCheckpointIndicator(indicatorPos) {
+    if (!ctx || !canvas || !indicatorPos) return;
+    
+    ctx.save();
+    
+    // Gentle pulsing effect (0.5 to 1.0 opacity)
+    const pulse = Math.sin(Date.now() / 800) * 0.25 + 0.75; // Slower, gentler pulse
+    
+    const arrowSize = 25;
+    const arrowX = indicatorPos.x;
+    const arrowY = indicatorPos.y;
+    const angle = indicatorPos.angle;
+    
+    ctx.translate(arrowX, arrowY);
+    ctx.rotate(angle);
+    
+    // Draw arrow with pulsing opacity
+    ctx.globalAlpha = pulse;
+    ctx.fillStyle = '#00FF00';
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.lineWidth = 2;
+    
+    // Draw arrow shape (pointing right, will be rotated)
+    ctx.beginPath();
+    ctx.moveTo(arrowSize, 0); // Tip
+    ctx.lineTo(-arrowSize * 0.5, -arrowSize * 0.6); // Bottom left
+    ctx.lineTo(-arrowSize * 0.3, 0); // Inner left
+    ctx.lineTo(-arrowSize * 0.5, arrowSize * 0.6); // Top left
+    ctx.closePath();
+    
+    ctx.fill();
+    ctx.stroke();
+    
+    // Draw glow effect
+    ctx.globalAlpha = pulse * 0.3;
+    ctx.fillStyle = '#00FF00';
+    ctx.beginPath();
+    ctx.arc(0, 0, arrowSize * 1.2, 0, Math.PI * 2);
+    ctx.fill();
+    
+    ctx.restore();
+}
+
+// Draw UI (timer and checkpoint progress)
+function drawUI() {
+    if (!ctx || !canvas) return;
+    
+    ctx.save();
+    
+    // Draw timer
+    if (game.startTime) {
+        // Calculate elapsed time - use gameOverTime/gameWonTime if game ended, otherwise current time
+        let endTime = Date.now();
+        if (game.gameOver && game.gameOverTime) {
+            endTime = game.gameOverTime;
+        } else if (game.gameWon && game.gameWonTime) {
+            endTime = game.gameWonTime;
+        }
+        const elapsed = (endTime - game.startTime) / 1000; // Convert to seconds
+        const minutes = Math.floor(elapsed / 60);
+        const seconds = (elapsed % 60).toFixed(2);
+        const timeString = `${minutes}:${seconds.padStart(5, '0')}`;
+        
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+        ctx.fillRect(10, 10, 150, 50);
+        
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = 'bold 24px Arial';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillText('Time:', 15, 15);
+        ctx.fillText(timeString, 15, 35);
+    }
+    
+    // Draw checkpoint progress
+    if (!game.gameOver && !game.gameWon) {
+        const passedCount = game.checkpoints.filter(cp => cp.passed).length;
+        const totalCount = game.totalCheckpoints;
+        const progressText = `Checkpoints: ${passedCount} / ${totalCount}`;
+        
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+        ctx.fillRect(10, 70, 200, 40);
+        
+        ctx.fillStyle = '#FFFFFF';
+        ctx.font = 'bold 20px Arial';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillText(progressText, 15, 75);
+        
+        // Draw checkpoint indicator if current checkpoint is off-screen
+        if (game.checkpoints.length > 0 && game.currentCheckpointIndex < game.checkpoints.length) {
+            const currentCheckpoint = game.checkpoints[game.currentCheckpointIndex];
+            const indicatorPos = getCheckpointIndicatorPosition(currentCheckpoint);
+            if (indicatorPos) {
+                drawCheckpointIndicator(indicatorPos);
+            }
+        }
+    }
+    
+    ctx.restore();
 }
 
 // Initialize barrels
@@ -1240,7 +1591,7 @@ function update() {
     // Update explosions even when game is over
     game.explosions = game.explosions.filter(explosion => updateExplosion(explosion));
     
-    if (game.gameOver) return;
+    if (!game.gameStarted || game.gameOver || game.gameWon) return;
     
     // Handle rotation (only when moving)
     if (Math.abs(car.speed) > 0.01) {
@@ -1436,6 +1787,22 @@ function update() {
     // Update camera
     updateCamera();
     
+    // Check checkpoint collisions
+    if (game.checkpoints.length > 0 && game.currentCheckpointIndex < game.checkpoints.length) {
+        const currentCheckpoint = game.checkpoints[game.currentCheckpointIndex];
+        if (checkCheckpointCollision(car, currentCheckpoint)) {
+            currentCheckpoint.passed = true;
+            game.currentCheckpointIndex++;
+            
+            // If all checkpoints passed, win the game!
+            if (game.currentCheckpointIndex >= game.checkpoints.length) {
+                // All checkpoints passed!
+                game.gameWon = true;
+                game.gameWonTime = Date.now();
+            }
+        }
+    }
+    
     // Update barrel physics
     game.barrels.forEach(barrel => {
         if (barrel.exploded) return;
@@ -1496,6 +1863,79 @@ function drawGameOver() {
     ctx.fillText('Press R to restart', canvas.width / 2, canvas.height / 2 + 30);
 }
 
+// Draw win screen with stats
+function drawWinScreen() {
+    if (!ctx || !canvas) return;
+    
+    // Semi-transparent overlay
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    
+    // Calculate stats
+    const elapsed = game.gameWonTime ? (game.gameWonTime - game.startTime) / 1000 : 0;
+    const minutes = Math.floor(elapsed / 60);
+    const seconds = (elapsed % 60).toFixed(2);
+    const timeString = `${minutes}:${seconds.padStart(5, '0')}`;
+    const checkpointsPassed = game.checkpoints.filter(cp => cp.passed).length;
+    const totalCheckpoints = game.totalCheckpoints;
+    
+    // Win message
+    ctx.fillStyle = '#00FF00';
+    ctx.font = 'bold 48px Arial';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('RACE COMPLETE!', canvas.width / 2, canvas.height / 2 - 150);
+    
+    // Stats box background
+    const statsBoxY = canvas.height / 2 - 50;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.1)';
+    ctx.fillRect(canvas.width / 2 - 200, statsBoxY - 80, 400, 160);
+    ctx.strokeStyle = '#00FF00';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(canvas.width / 2 - 200, statsBoxY - 80, 400, 160);
+    
+    // Stats
+    ctx.fillStyle = '#FFFFFF';
+    ctx.font = 'bold 28px Arial';
+    ctx.fillText('Final Stats', canvas.width / 2, statsBoxY - 50);
+    
+    ctx.font = '24px Arial';
+    ctx.fillText(`Time: ${timeString}`, canvas.width / 2, statsBoxY - 10);
+    ctx.fillText(`Checkpoints: ${checkpointsPassed} / ${totalCheckpoints}`, canvas.width / 2, statsBoxY + 30);
+    
+    // Restart instruction
+    ctx.font = '20px Arial';
+    ctx.fillStyle = '#CCCCCC';
+    ctx.fillText('Press R to restart', canvas.width / 2, canvas.height / 2 + 100);
+}
+
+// Draw start screen
+function drawStartScreen() {
+    if (!ctx || !canvas) return;
+    
+    // Semi-transparent overlay
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.8)';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    
+    // Title
+    ctx.fillStyle = '#FFFFFF';
+    ctx.font = 'bold 56px Arial';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('CAR GAME', canvas.width / 2, canvas.height / 2 - 100);
+    
+    // Instructions
+    ctx.font = 'bold 32px Arial';
+    ctx.fillText('Press R to Start', canvas.width / 2, canvas.height / 2);
+    
+    // Game instructions
+    ctx.font = '20px Arial';
+    ctx.fillStyle = '#CCCCCC';
+    ctx.fillText('Use WASD or Arrow Keys to drive', canvas.width / 2, canvas.height / 2 + 60);
+    ctx.fillText('Hold SPACEBAR to drift!', canvas.width / 2, canvas.height / 2 + 90);
+    ctx.fillText('Pass through all checkpoints to win', canvas.width / 2, canvas.height / 2 + 120);
+}
+
 // Main game loop
 function gameLoop() {
     if (!ctx || !canvas) {
@@ -1512,16 +1952,36 @@ function gameLoop() {
     // Draw barrels
     game.barrels.forEach(barrel => drawBarrel(barrel));
     
+    // Draw current checkpoint (only show one at a time)
+    if (game.checkpoints.length > 0 && game.currentCheckpointIndex < game.checkpoints.length) {
+        drawCheckpoint(game.checkpoints[game.currentCheckpointIndex]);
+    }
+    
     // Update game state
     update();
     
-    // Draw car (if not game over)
-    if (!game.gameOver) {
+    // Draw car (if not game over or won)
+    if (!game.gameOver && !game.gameWon) {
         drawCar();
     }
     
     // Draw explosions on top of everything for visibility
     game.explosions.forEach(explosion => drawExplosion(explosion));
+    
+    // Draw UI (timer and progress) - only when game has started
+    if (game.gameStarted) {
+        drawUI();
+    }
+    
+    // Draw start screen if game hasn't started
+    if (!game.gameStarted) {
+        drawStartScreen();
+    }
+    
+    // Draw win screen
+    if (game.gameWon && game.gameWonTime) {
+        drawWinScreen();
+    }
     
     // Draw game over screen only after 2 seconds
     if (game.gameOver && game.gameOverTime) {
@@ -1555,14 +2015,27 @@ function restartGame() {
     game.camera.y = game.car.y - canvas.height / 2;
     game.gameOver = false;
     game.gameOverTime = null;
+    game.gameWon = false;
+    game.gameWonTime = null;
+    game.gameStarted = false;
+    game.currentCheckpointIndex = 0;
     game.explosions = [];
+    game.startTime = null;
     initBarrels();
+    initCheckpoints();
 }
 
-// Restart on R key
+// Start/Restart on R key
 document.addEventListener('keydown', (e) => {
-    if (e.key.toLowerCase() === 'r' && game.gameOver) {
-        restartGame();
+    if (e.key.toLowerCase() === 'r') {
+        if (!game.gameStarted) {
+            // Start the game
+            game.gameStarted = true;
+            game.startTime = Date.now();
+        } else if (game.gameOver || game.gameWon) {
+            // Restart the game
+            restartGame();
+        }
     }
 });
 
@@ -1588,6 +2061,13 @@ function initGame() {
     
     // Initialize barrels after canvas is sized
     initBarrels();
+    
+    // Initialize checkpoints
+    initCheckpoints();
+    
+    // Don't start timer yet - wait for player to press R
+    game.startTime = null;
+    game.gameStarted = false;
     
     // Start game loop
     gameLoop();
