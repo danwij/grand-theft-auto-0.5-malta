@@ -52,8 +52,10 @@ const game = {
         angle: 0, // in radians
         speed: 0,
         maxSpeed: 5,
+        maxReverseSpeed: 2.5, // Slower max speed in reverse
         acceleration: 0.2,
-        deceleration: 0.1,
+        reverseAcceleration: 0.1, // Slower acceleration in reverse
+        deceleration: 0.03,
         rotationSpeed: 0.05,
         vx: 0, // Velocity X component (for drifting)
         vy: 0, // Velocity Y component (for drifting)
@@ -1668,9 +1670,9 @@ function update() {
         car.vx += forwardVx * car.acceleration;
         car.vy += forwardVy * car.acceleration;
     } else if (game.keys.s) {
-        // Accelerate backward
-        car.vx -= forwardVx * car.acceleration;
-        car.vy -= forwardVy * car.acceleration;
+        // Accelerate backward (with reduced acceleration)
+        car.vx -= forwardVx * car.reverseAcceleration;
+        car.vy -= forwardVy * car.reverseAcceleration;
     }
     
     // Update car.speed for tracking (based on actual velocity)
@@ -1719,7 +1721,7 @@ function update() {
     }
     
     // Apply friction - maintain speed during drift
-    const friction = game.keys.space && isDrifting ? 0.99 : (game.keys.space ? 0.97 : 0.98);
+    const friction = game.keys.space && isDrifting ? 0.99 : (game.keys.space ? 0.97 : 0.995);
     car.vx *= friction;
     car.vy *= friction;
     
@@ -1727,20 +1729,26 @@ function update() {
     if (Math.abs(car.vx) < 0.05) car.vx = 0;
     if (Math.abs(car.vy) < 0.05) car.vy = 0;
     
-    // Clamp velocity to max speed
+    // Clamp velocity to max speed (different for forward vs reverse)
     const finalSpeed = Math.sqrt(car.vx * car.vx + car.vy * car.vy);
-    if (finalSpeed > car.maxSpeed) {
-        car.vx = (car.vx / finalSpeed) * car.maxSpeed;
-        car.vy = (car.vy / finalSpeed) * car.maxSpeed;
+    // Determine if moving forward or backward relative to car direction
+    const forwardDot = (car.vx * forwardVx + car.vy * forwardVy);
+    const effectiveMaxSpeed = forwardDot < 0 ? car.maxReverseSpeed : car.maxSpeed;
+    
+    if (finalSpeed > effectiveMaxSpeed) {
+        car.vx = (car.vx / finalSpeed) * effectiveMaxSpeed;
+        car.vy = (car.vy / finalSpeed) * effectiveMaxSpeed;
     }
     
     // Apply natural deceleration when not accelerating
     if (!game.keys.w && !game.keys.s) {
         const speed = Math.sqrt(car.vx * car.vx + car.vy * car.vy);
         if (speed > 0.01) {
-            const decelFactor = 1 - (car.deceleration / speed);
-            car.vx *= Math.max(0, decelFactor);
-            car.vy *= Math.max(0, decelFactor);
+            // Use a more gradual deceleration that's proportional to speed
+            // This creates a more realistic coasting effect
+            const decelFactor = 1 - (car.deceleration / Math.max(speed, 0.5));
+            car.vx *= Math.max(0.95, decelFactor); // Minimum 95% retention per frame
+            car.vy *= Math.max(0.95, decelFactor);
         }
     }
     
