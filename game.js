@@ -1828,7 +1828,7 @@ function drawStartScreen() {
     ctx.font = 'bold 56px Arial';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.fillText('CAR GAME', canvas.width / 2, canvas.height / 2 - 100);
+    ctx.fillText('Grant Theft Malta 0.5', canvas.width / 2, canvas.height / 2 - 100, canvas.width - 20);
     
     ctx.font = '24px Arial';
     ctx.fillText(`Start: ${game.start.name}`, canvas.width / 2, canvas.height / 2 - 50, canvas.width - 40);
