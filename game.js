@@ -24,6 +24,7 @@ function resizeCanvas() {
     
     // Keep the car in view
     centerCamera();
+    game.mapDrawn = false;
 }
 
 // World dimensions (larger than canvas), 20 pixels per meter
@@ -83,9 +84,13 @@ const game = {
         streets: null, // Grid of street segments {x1, y1, x2, y2, width, dashOffset}
         houses: null,   // Grid of houses {points, color}
         intersections: null, // Grid of intersections {x, y, radius}
+        roadGraph: null, // Map of road points to the points they connect to
         networks: [], // Intersections per connected road network (Malta, Gozo, other)
         islands: [] // Coastlines {points}
     },
+    route: null, // Way to the next checkpoint {points, length, checkpoint, age}
+    mapOpenedAt: null, // Timestamp when the map was opened, null while it is closed
+    mapDrawn: false, // The map only has to be drawn once each time it opens
     chosenStart: null, // Address picked in the search, null for a random town
     start: null, // Where this race starts {name, x, y, angle, network}
     barrels: [],
@@ -256,6 +261,7 @@ function loadTown() {
     });
     
     game.town.streets = buildGrid(streets);
+    game.town.roadGraph = buildRoadGraph(streets);
     game.town.houses = buildGrid(houses);
     game.town.intersections = buildGrid(game.town.networks.flat());
     game.town.islands = MALTA.land.map(shape => {
@@ -357,6 +363,80 @@ function isOutsideRoad(x, y) {
     return true;
 }
 
+// Put every road point in a graph: point -> the points it is connected to
+function buildRoadGraph(streets) {
+    const graph = new Map();
+    const connect = (x1, y1, x2, y2) => {
+        const key = pointKey(x1, y1);
+        if (!graph.has(key)) graph.set(key, []);
+        graph.get(key).push({ x: x2, y: y2, length: Math.hypot(x2 - x1, y2 - y1) });
+    };
+    for (const { x1, y1, x2, y2 } of streets) {
+        connect(x1, y1, x2, y2);
+        connect(x2, y2, x1, y1);
+    }
+    return graph;
+}
+
+function pointKey(x, y) {
+    return x * 1000000 + y;
+}
+
+// Shortest way over the roads to a checkpoint (A*), one-way streets are ignored.
+// Returns {points: [[x, y], ...], length}, or null when there is no road to it
+function findRoute(from, checkpoint) {
+    const goal = pointKey(checkpoint.x, checkpoint.y);
+    const reached = new Map();
+    
+    // Points to look at, grouped by the total distance if we go through them. Groups of
+    // 50 pixels (2.5 m) make this fast, and the route at most that much longer than needed
+    const groups = [];
+    let current = 0;
+    const reach = (x, y, distance, previous) => {
+        const key = pointKey(x, y);
+        if (distance >= (reached.get(key)?.distance ?? Infinity)) return;
+        const point = { x, y, key, distance, previous };
+        reached.set(key, point);
+        const total = distance + Math.hypot(checkpoint.x - x, checkpoint.y - y);
+        const group = Math.max(current, Math.floor(total / 50));
+        groups[group] ??= [];
+        groups[group].push(point);
+    };
+    
+    // Start on the closest road, in both directions
+    const start = closestRoadPoint(from.x, from.y);
+    const { x1, y1, x2, y2 } = start.street;
+    reach(x1, y1, Math.hypot(x1 - start.x, y1 - start.y), null);
+    reach(x2, y2, Math.hypot(x2 - start.x, y2 - start.y), null);
+    
+    for (; current < groups.length; current++) {
+        for (const point of groups[current] || []) {
+            if (reached.get(point.key) !== point) continue; // Found a shorter way here since
+            if (point.key === goal) {
+                const points = [];
+                for (let p = point; p; p = p.previous) points.push([p.x, p.y]);
+                points.push([start.x, start.y]);
+                return { points: points.reverse(), length: point.distance };
+            }
+            for (const next of game.town.roadGraph.get(point.key)) {
+                reach(next.x, next.y, point.distance + next.length, point);
+            }
+        }
+    }
+    return null;
+}
+
+// Keep the route up to date while driving, a few times per second
+function updateRoute() {
+    const checkpoint = game.checkpoints[game.currentCheckpointIndex];
+    if (!checkpoint) {
+        game.route = null;
+        return;
+    }
+    if (game.route?.checkpoint === checkpoint && ++game.route.age < 10) return;
+    game.route = { ...findRoute(game.car, checkpoint), checkpoint, age: 0 };
+}
+
 // Put the car at the chosen address, or in a random town
 function placeCarAtStart() {
     const start = game.chosenStart || MALTA.starts[Math.floor(Math.random() * MALTA.starts.length)];
@@ -371,6 +451,8 @@ function placeCarAtStart() {
     game.car.yawRate = 0;
     game.car.stuckAt = null;
     game.previous = null;
+    game.route = null;
+    game.mapOpenedAt = null;
     centerCamera();
 }
 
@@ -1209,7 +1291,7 @@ function closestRoadPoint(x, y) {
         let closest = { distance: Infinity };
         for (const street of itemsInArea(game.town.streets, x - range, y - range, x + range, y + range)) {
             const point = closestPointOnLine(x, y, street.x1, street.y1, street.x2, street.y2);
-            if (point.distance < closest.distance) closest = point;
+            if (point.distance < closest.distance) closest = { ...point, street };
         }
         if (closest.distance <= range) return closest;
     }
@@ -1277,6 +1359,114 @@ function tracePolygon(points) {
     ctx.closePath();
 }
 
+// Draw the route to the next checkpoint as green dots
+function drawRoute(dotSize, spacing) {
+    if (!game.route?.points) return;
+    
+    ctx.save();
+    ctx.strokeStyle = '#00FF00';
+    ctx.lineWidth = dotSize;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.setLineDash([0, spacing]);
+    ctx.beginPath();
+    // From the checkpoint to the car, so the dots stay in place while the car moves
+    for (let i = game.route.points.length - 1; i >= 0; i--) {
+        const [x, y] = game.route.points[i];
+        ctx.lineTo(x - game.camera.x, y - game.camera.y);
+    }
+    ctx.stroke();
+    ctx.restore();
+}
+
+// Open or close the map. The game and its timer are paused while it is open
+function toggleMap() {
+    if (game.mapOpenedAt) {
+        game.startTime += Date.now() - game.mapOpenedAt;
+        game.mapOpenedAt = null;
+    } else if (game.gameStarted && !game.gameOver && !game.gameWon) {
+        game.mapOpenedAt = Date.now();
+        game.mapDrawn = false;
+        game.route = null; // Start the route exactly at the car
+        updateRoute();
+    }
+}
+
+// Draw the map, zoomed to show the car and the whole route
+function drawMap() {
+    const car = game.car;
+    const checkpoint = game.route.checkpoint;
+    const points = [[car.x, car.y], [checkpoint.x, checkpoint.y], ...(game.route.points || [])];
+    const { minX, minY, maxX, maxY } = boundsOf(points);
+    
+    const margin = 60;
+    const top = game.hud.top + 50; // Leaves room for the title
+    const width = canvas.width - 2 * margin;
+    const height = Math.max(100, canvas.height - top - game.hud.bottom - 2 * margin);
+    const scale = Math.min(0.15, width / (maxX - minX), height / (maxY - minY));
+    
+    // Everything is drawn relative to the camera, so point it at the map area
+    const camera = { ...game.camera };
+    game.camera.x = (minX + maxX) / 2 - canvas.width / 2 / scale;
+    game.camera.y = (minY + maxY) / 2 - (top + margin + height / 2) / scale;
+    const left = game.camera.x;
+    const up = game.camera.y;
+    
+    ctx.fillStyle = '#1f6f9f';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.save();
+    ctx.scale(scale, scale);
+    ctx.fillStyle = '#2d5016';
+    ctx.beginPath();
+    game.town.islands.forEach(island => tracePolygon(island.points));
+    ctx.fill();
+    drawTown(left, up, left + canvas.width / scale, up + canvas.height / scale);
+    drawRoute(7 / scale, 13 / scale);
+    ctx.restore();
+    
+    // Checkpoint
+    const toMap = ({ x, y }) => [(x - left) * scale, (y - up) * scale];
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = '#FFFFFF';
+    ctx.fillStyle = '#008000';
+    ctx.beginPath();
+    ctx.arc(...toMap(checkpoint), 14, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#FFFFFF';
+    ctx.font = 'bold 16px Arial';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(game.currentCheckpointIndex + 1, ...toMap(checkpoint));
+    
+    // Car, as an arrow in the direction it points
+    ctx.save();
+    ctx.translate(...toMap(car));
+    ctx.rotate(car.angle);
+    ctx.fillStyle = '#ff4444';
+    ctx.beginPath();
+    ctx.moveTo(0, -16);
+    ctx.lineTo(11, 13);
+    ctx.lineTo(0, 7);
+    ctx.lineTo(-11, 13);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+    
+    // Title
+    const distance = game.route.points ? `${Math.round(game.route.length / 20)} m to` : 'No road to';
+    const title = `${distance} checkpoint ${game.currentCheckpointIndex + 1} of ${game.totalCheckpoints} - press M to close`;
+    ctx.font = 'bold 18px Arial';
+    const titleWidth = Math.min(canvas.width - 20, ctx.measureText(title).width + 30);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+    ctx.fillRect((canvas.width - titleWidth) / 2, game.hud.top + 10, titleWidth, 36);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillText(title, canvas.width / 2, game.hud.top + 28, titleWidth - 20);
+    
+    Object.assign(game.camera, camera);
+}
+
 // Draw background (sea, land, houses and streets)
 function drawBackground() {
     if (!ctx || !canvas) return;
@@ -1298,6 +1488,11 @@ function drawBackground() {
         }
     }
     
+    drawTown(left, top, right, bottom);
+}
+
+// Draw the houses and streets inside a part of the world
+function drawTown(left, top, right, bottom) {
     // Draw visible houses first (so streets appear on top)
     ctx.strokeStyle = '#000000';
     ctx.lineWidth = 2;
@@ -1505,6 +1700,8 @@ function update() {
         }
     }
     
+    updateRoute();
+    
     // Update barrel physics
     game.barrels.forEach(barrel => {
         if (barrel.exploded) return;
@@ -1645,7 +1842,8 @@ function drawStartScreen() {
     ctx.fillStyle = '#CCCCCC';
     ctx.fillText('Use WASD or Arrow Keys to drive', canvas.width / 2, canvas.height / 2 + 60);
     ctx.fillText('Hold SPACEBAR to drift!', canvas.width / 2, canvas.height / 2 + 90);
-    ctx.fillText('Pass through all checkpoints to win', canvas.width / 2, canvas.height / 2 + 120);
+    ctx.fillText('Follow the green dots through all checkpoints to win', canvas.width / 2, canvas.height / 2 + 120, canvas.width - 20);
+    ctx.fillText('Press M for the map', canvas.width / 2, canvas.height / 2 + 150);
 }
 
 // Run as many game steps as fit in the elapsed time, returns how far we are into the next one (0-1)
@@ -1671,6 +1869,15 @@ function gameLoop(time) {
         return;
     }
     
+    // The map pauses the game
+    if (game.mapOpenedAt) {
+        if (!game.mapDrawn) drawMap();
+        game.mapDrawn = true;
+        lastFrameTime = time;
+        requestAnimationFrame(gameLoop);
+        return;
+    }
+    
     // Update game state
     const progress = runSteps(time - (lastFrameTime ?? time));
     lastFrameTime = time;
@@ -1692,6 +1899,7 @@ function gameLoop(time) {
     
     // Draw background
     drawBackground();
+    drawRoute(12, 36);
     
     // Draw barrels
     game.barrels.forEach(barrel => drawBarrel(barrel));
@@ -1756,8 +1964,9 @@ function restartGame() {
     initBarrels();
 }
 
-// Start/Restart on R key
+// Start/Restart on R key, map on M key
 document.addEventListener('keydown', (e) => {
+    if (e.key.toLowerCase() === 'm' && !e.repeat) toggleMap();
     if (e.key.toLowerCase() === 'r') {
         if (!game.gameStarted) {
             // Start the game

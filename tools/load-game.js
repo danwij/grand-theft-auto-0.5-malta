@@ -14,6 +14,6 @@ vm.runInContext(`${read('malta-map.js')}\n${read('game.js')}
     loadTown();
     this.api = {
         MALTA, MAP_SCALE, game, placeCarAtStart, initCheckpoints, initBarrels, findObstacle, moveCar,
-        isOnLand, updateHandling, runSteps, searchAddresses
+        isOnLand, updateHandling, runSteps, searchAddresses, findRoute, toggleMap
     };`, context);
 module.exports = context.api;
