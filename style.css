@@ -6,29 +6,95 @@
 
 body {
     font-family: Arial, sans-serif;
-    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-    display: flex;
-    justify-content: center;
-    align-items: center;
-    min-height: 100vh;
+    background: #2d5016;
     overflow: hidden;
 }
 
+/* Lies over the game: search at the top, controls at the bottom */
 .container {
+    position: fixed;
+    inset: 0;
     display: flex;
     flex-direction: column;
+    justify-content: space-between;
     align-items: center;
-    gap: 20px;
-    padding: 20px;
+    padding: 10px;
+    pointer-events: none;
+}
+
+.container > * {
+    pointer-events: auto;
+}
+
+.search {
+    position: relative;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    max-width: 600px;
+    padding: 8px 12px;
+    background: rgba(0, 0, 0, 0.7);
+    border-radius: 10px;
+    color: white;
+}
+
+.search input,
+.search button {
+    padding: 8px 10px;
+    font: inherit;
+    border: 1px solid #333;
+    border-radius: 6px;
+}
+
+.search input {
+    flex: 1 1 200px;
+    min-width: 0;
+}
+
+.search button {
+    background: white;
+    color: #222;
+    cursor: pointer;
+}
+
+/* Lies over the game, so the page doesn't move while typing */
+.search-results {
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    z-index: 1;
+    background: white;
+    color: #222;
+    border-radius: 6px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
+}
+
+.search-results ul {
+    list-style: none;
+}
+
+.search-results li button {
+    width: 100%;
+    border: none;
+    text-align: left;
+}
+
+.search-results li button:hover,
+.search-results li button:focus-visible {
+    background: #dde3ff;
+}
+
+#addressStatus:not(:empty) {
+    padding: 8px 10px;
 }
 
 #gameCanvas {
-    border: 3px solid #333;
-    border-radius: 10px;
-    background: #2d5016;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
-    max-width: 100%;
-    height: auto;
+    position: fixed;
+    inset: 0;
+    z-index: -1;
 }
 
 .controls {
@@ -73,20 +139,25 @@ body {
 }
 
 .instructions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 2px 20px;
+    padding: 6px 12px;
+    background: rgba(0, 0, 0, 0.7);
+    border-radius: 10px;
     color: white;
-    text-align: center;
-    font-size: 16px;
-    text-shadow: 2px 2px 4px rgba(0, 0, 0, 0.5);
+    font-size: 14px;
+}
+
+.instructions a {
+    color: inherit;
 }
 
 /* Show mobile controls on touch devices */
 @media (hover: none) and (pointer: coarse) {
     .mobile-controls {
         display: block;
-    }
-    
-    .instructions {
-        font-size: 14px;
     }
 }
 

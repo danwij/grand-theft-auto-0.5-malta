@@ -12,35 +12,28 @@ if (!ctx) {
 function resizeCanvas() {
     if (!canvas) return;
     
-    const maxWidth = Math.min(800, window.innerWidth - 40);
-    const maxHeight = Math.min(600, window.innerHeight - 200);
-    canvas.width = maxWidth;
-    canvas.height = maxHeight;
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
     
-    // Set car position in world coordinates (center of world)
-    if (game && game.car) {
-        game.car.x = WORLD_WIDTH / 2;
-        game.car.y = WORLD_HEIGHT / 2;
-        
-        // Ensure car doesn't spawn in a house - push it out if needed
-        if (game.town && game.town.houses) {
-            game.town.houses.forEach(house => {
-                handleCarHouseCollision(game.car, house);
-            });
-        }
-        
-        // Center camera on car
-        game.camera.x = game.car.x - canvas.width / 2;
-        game.camera.y = game.car.y - canvas.height / 2;
-    }
+    // The search and controls lie over the game: keep the arrow and scores clear of them
+    const search = document.getElementById('addressSearch').getBoundingClientRect();
+    const controls = document.querySelector('.controls').getBoundingClientRect();
+    game.hud.top = search.bottom;
+    game.hud.bottom = canvas.height - controls.top;
+    game.hud.scoresTop = search.left < 220 ? search.bottom + 10 : 10;
+    
+    // Keep the car in view
+    centerCamera();
 }
 
-// World dimensions (larger than canvas)
-const WORLD_WIDTH = 3000;
-const WORLD_HEIGHT = 3000;
+// World dimensions (larger than canvas), 20 pixels per meter
+const MAP_SCALE = 2; // Pixels per map unit (0.1 m)
+const WORLD_WIDTH = MALTA.width * MAP_SCALE;
+const WORLD_HEIGHT = MALTA.height * MAP_SCALE;
+const CELL_SIZE = 1000; // Size of the grid cells used to look up what is nearby
 
-// Camera/viewport settings
-const CAMERA_EDGE_THRESHOLD = 100; // Distance from edge to trigger scrolling
+// Game speed: always 60 steps per second, whatever the refresh rate of the screen
+const STEP_MS = 1000 / 60;
 
 // Game state
 const game = {
@@ -51,15 +44,27 @@ const game = {
         height: 60,
         angle: 0, // in radians
         speed: 0,
-        maxSpeed: 5,
-        maxReverseSpeed: 2.5, // Slower max speed in reverse
-        acceleration: 0.2,
-        reverseAcceleration: 0.1, // Slower acceleration in reverse
-        deceleration: 0.03,
-        rotationSpeed: 0.05,
-        vx: 0, // Velocity X component (for drifting)
-        vy: 0, // Velocity Y component (for drifting)
-        traction: 0.15 // How quickly velocity aligns with car angle (lower = more drift)
+        vx: 0, // Velocity in world coordinates, pixels per step
+        vy: 0,
+        stuckAt: null, // Where the car last got going, and how many steps it has been trying since
+        stuckSteps: 0,
+        steer: 0, // Current angle of the front wheels, in radians
+        yawRate: 0, // How fast the car is turning, radians per step
+        
+        // Handling, in pixels and steps (1/60 s). 1 pixel per step is about 11 km/h
+        maxSpeed: 7,
+        maxReverseSpeed: 2.5,
+        acceleration: 0.14,
+        reverseAcceleration: 0.08,
+        braking: 0.22,
+        handbraking: 0.04,
+        rolling: 0.02, // Slowing down without throttle
+        maxSteer: 0.75,
+        steerSpeed: 0.075, // How fast the wheels turn
+        wheelBase: 40, // Shorter turns tighter
+        grip: 0.17, // Sideways grip of the tires, limits how fast corners can be taken
+        slideGrip: 0.09, // Grip once the car is sliding
+        handbrakeGrip: 0.05 // Grip with the handbrake on
     },
     keys: {
         w: false,
@@ -72,11 +77,17 @@ const game = {
         x: 0, // Camera position in world coordinates
         y: 0  // Camera position in world coordinates
     },
+    hud: { top: 0, bottom: 0, scoresTop: 10 }, // Space taken by the search and controls
+    previous: null, // Car and camera one step ago, for smooth drawing between steps
     town: {
-        streets: [], // Array of street segments {x1, y1, x2, y2, width, isVertical}
-        houses: [],   // Array of houses {x, y, width, height, color}
-        intersections: [] // Array of intersection points {x, y}
+        streets: null, // Grid of street segments {x1, y1, x2, y2, width, dashOffset}
+        houses: null,   // Grid of houses {points, color}
+        intersections: null, // Grid of intersections {x, y, radius}
+        networks: [], // Intersections per connected road network (Malta, Gozo, other)
+        islands: [] // Coastlines {points}
     },
+    chosenStart: null, // Address picked in the search, null for a random town
+    start: null, // Where this race starts {name, x, y, angle, network}
     barrels: [],
     explosions: [],
     gameOver: false,
@@ -144,309 +155,369 @@ setupMobileButton(leftBtn, 'a');
 setupMobileButton(downBtn, 's');
 setupMobileButton(rightBtn, 'd');
 
-// Generate town layout with streets and houses
-function generateTown() {
-    game.town.streets = [];
-    game.town.houses = [];
-    game.town.intersections = []; // Track intersection points
-    
-    const streetWidth = 120; // Scaled up from 80
-    const blockSize = 450; // Size of each city block (scaled up from 300)
-    const houseSize = 90; // Scaled up from 60
-    const houseSpacing = 30; // Scaled up from 20
-    
-    // Track street positions for intersection detection
-    const verticalStreets = [];
-    const horizontalStreets = [];
-    
-    // Create grid of streets
-    // Vertical streets
-    for (let x = 200; x < WORLD_WIDTH - 200; x += blockSize) {
-        verticalStreets.push(x);
-        game.town.streets.push({
-            x1: x,
-            y1: 0,
-            x2: x,
-            y2: WORLD_HEIGHT,
-            width: streetWidth,
-            isVertical: true
-        });
+// Put items in every grid cell their bounding box touches, so only nearby ones are looked at
+function buildGrid(items) {
+    const cells = new Map();
+    for (const item of items) {
+        for (let cx = Math.floor(item.minX / CELL_SIZE); cx <= Math.floor(item.maxX / CELL_SIZE); cx++) {
+            for (let cy = Math.floor(item.minY / CELL_SIZE); cy <= Math.floor(item.maxY / CELL_SIZE); cy++) {
+                const key = cellKey(cx, cy);
+                if (!cells.has(key)) cells.set(key, []);
+                cells.get(key).push(item);
+            }
+        }
     }
-    
-    // Horizontal streets
-    for (let y = 200; y < WORLD_HEIGHT - 200; y += blockSize) {
-        horizontalStreets.push(y);
-        game.town.streets.push({
-            x1: 0,
-            y1: y,
-            x2: WORLD_WIDTH,
-            y2: y,
-            width: streetWidth,
-            isVertical: false
-        });
-    }
-    
-    // Mark all intersections
-    verticalStreets.forEach(vx => {
-        horizontalStreets.forEach(hy => {
-            game.town.intersections.push({ x: vx, y: hy });
-        });
-    });
-    
-    // Place houses in blocks (between streets)
-    // Blocks are between street positions
-    for (let i = 0; i < verticalStreets.length - 1; i++) {
-        for (let j = 0; j < horizontalStreets.length - 1; j++) {
-            const blockLeft = verticalStreets[i] + streetWidth / 2;
-            const blockRight = verticalStreets[i + 1] - streetWidth / 2;
-            const blockTop = horizontalStreets[j] + streetWidth / 2;
-            const blockBottom = horizontalStreets[j + 1] - streetWidth / 2;
-            
-            const blockWidth = blockRight - blockLeft;
-            const blockHeight = blockBottom - blockTop;
-            
-            // Only place houses if block is large enough
-            if (blockWidth > houseSize && blockHeight > houseSize) {
-                // Place 2-4 houses per block
-                const houseCount = 2 + Math.floor(Math.random() * 3);
-                
-                for (let k = 0; k < houseCount; k++) {
-                    // Random position within block
-                    const houseX = blockLeft + houseSpacing + Math.random() * (blockWidth - houseSize - houseSpacing * 2);
-                    const houseY = blockTop + houseSpacing + Math.random() * (blockHeight - houseSize - houseSpacing * 2);
-                    
-                    // Random house colors
-                    const colors = ['#8B4513', '#654321', '#A0522D', '#CD853F', '#D2691E'];
-                    const color = colors[Math.floor(Math.random() * colors.length)];
-                    
-                    game.town.houses.push({
-                        x: houseX,
-                        y: houseY,
-                        width: houseSize + Math.random() * 30, // Scaled up variation
-                        height: houseSize + Math.random() * 30, // Scaled up variation
-                        color: color
-                    });
+    return cells;
+}
+
+function cellKey(cx, cy) {
+    return cx * 100000 + cy;
+}
+
+// All items whose bounding box touches the given rectangle
+function itemsInArea(grid, minX, minY, maxX, maxY) {
+    const found = new Set();
+    for (let cx = Math.floor(minX / CELL_SIZE); cx <= Math.floor(maxX / CELL_SIZE); cx++) {
+        for (let cy = Math.floor(minY / CELL_SIZE); cy <= Math.floor(maxY / CELL_SIZE); cy++) {
+            for (const item of grid.get(cellKey(cx, cy)) || []) {
+                if (item.maxX >= minX && item.minX <= maxX && item.maxY >= minY && item.minY <= maxY) {
+                    found.add(item);
                 }
             }
         }
     }
+    return found;
 }
 
-// Check if a barrel position overlaps with any house
-function barrelOverlapsHouse(barrelX, barrelY, barrelRadius) {
-    for (const house of game.town.houses) {
-        // House bounding box
-        const houseLeft = house.x;
-        const houseRight = house.x + house.width;
-        const houseTop = house.y;
-        const houseBottom = house.y + house.height;
-        
-        // Find the closest point on the house rectangle to the barrel center
-        const closestX = Math.max(houseLeft, Math.min(barrelX, houseRight));
-        const closestY = Math.max(houseTop, Math.min(barrelY, houseBottom));
-        
-        // Calculate distance from barrel center to closest point
-        const dx = barrelX - closestX;
-        const dy = barrelY - closestY;
-        const distance = Math.sqrt(dx * dx + dy * dy);
-        
-        // Check if barrel overlaps with house (with a small margin for safety)
-        if (distance < barrelRadius + 5) {
-            return true;
+// Turn a stored shape ([x, y, dx, dy, ...]) into world points [[x, y], ...]
+function decodeShape(shape, firstIndex = 0) {
+    const points = [];
+    let x = 0;
+    let y = 0;
+    for (let i = firstIndex; i < shape.length; i += 2) {
+        x += shape[i];
+        y += shape[i + 1];
+        points.push([x * MAP_SCALE, y * MAP_SCALE]);
+    }
+    return points;
+}
+
+function boundsOf(points) {
+    const bounds = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
+    for (const [x, y] of points) {
+        bounds.minX = Math.min(bounds.minX, x);
+        bounds.minY = Math.min(bounds.minY, y);
+        bounds.maxX = Math.max(bounds.maxX, x);
+        bounds.maxY = Math.max(bounds.maxY, y);
+    }
+    return bounds;
+}
+
+// Load streets, houses, intersections and coastline from the Malta map
+function loadTown() {
+    const streets = [];
+    for (const road of MALTA.roads) {
+        const width = road[0] * MAP_SCALE;
+        const points = decodeShape(road, 1);
+        let dashOffset = 0; // Keeps the center line dashes even through bends
+        for (let i = 1; i < points.length; i++) {
+            const [x1, y1] = points[i - 1];
+            const [x2, y2] = points[i];
+            streets.push({
+                x1, y1, x2, y2, width, dashOffset,
+                minX: Math.min(x1, x2) - width / 2,
+                minY: Math.min(y1, y2) - width / 2,
+                maxX: Math.max(x1, x2) + width / 2,
+                maxY: Math.max(y1, y2) + width / 2
+            });
+            dashOffset += Math.hypot(x2 - x1, y2 - y1);
         }
+    }
+    
+    // Maltese limestone colors
+    const colors = ['#E3CFA0', '#D9C08C', '#CDB27C', '#E8D9B5', '#C9AE7F'];
+    const houses = MALTA.buildings.map((shape, i) => {
+        const points = decodeShape(shape);
+        return { points, color: colors[i % colors.length], ...boundsOf(points) };
+    });
+    
+    // Grouped by road network, since there is no road between Malta and Gozo
+    game.town.networks = MALTA.junctions.map(group => {
+        const intersections = [];
+        for (let i = 0; i < group.length; i += 3) {
+            const x = group[i] * MAP_SCALE;
+            const y = group[i + 1] * MAP_SCALE;
+            const radius = group[i + 2] * MAP_SCALE / 2;
+            intersections.push({
+                x, y, radius, minX: x - radius, minY: y - radius, maxX: x + radius, maxY: y + radius
+            });
+        }
+        return intersections;
+    });
+    
+    game.town.streets = buildGrid(streets);
+    game.town.houses = buildGrid(houses);
+    game.town.intersections = buildGrid(game.town.networks.flat());
+    game.town.islands = MALTA.land.map(shape => {
+        const points = decodeShape(shape);
+        return { points, ...boundsOf(points) };
+    });
+}
+
+// Cut a polygon down to the part inside a rectangle (Sutherland-Hodgman)
+function clipPolygon(points, minX, minY, maxX, maxY) {
+    const sides = [[0, minX, 1], [0, maxX, -1], [1, minY, 1], [1, maxY, -1]];
+    for (const [axis, limit, sign] of sides) {
+        const clipped = [];
+        for (let i = 0; i < points.length; i++) {
+            const a = points[(i || points.length) - 1];
+            const b = points[i];
+            const aInside = (a[axis] - limit) * sign >= 0;
+            const bInside = (b[axis] - limit) * sign >= 0;
+            if (aInside !== bInside) {
+                const t = (limit - a[axis]) / (b[axis] - a[axis]);
+                clipped.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+            }
+            if (bInside) clipped.push(b);
+        }
+        points = clipped;
+    }
+    return points;
+}
+
+// Land polygons inside one grid cell, worked out the first time the cell is needed
+const landCells = new Map();
+function landInCell(cx, cy) {
+    const key = cellKey(cx, cy);
+    if (!landCells.has(key)) {
+        // Overlap the neighbouring cells a little so no gaps show between them
+        const minX = cx * CELL_SIZE - 2;
+        const minY = cy * CELL_SIZE - 2;
+        const maxX = minX + CELL_SIZE + 4;
+        const maxY = minY + CELL_SIZE + 4;
+        landCells.set(key, game.town.islands
+            .filter(i => i.maxX >= minX && i.minX <= maxX && i.maxY >= minY && i.minY <= maxY)
+            .map(i => clipPolygon(i.points, minX, minY, maxX, maxY))
+            .filter(points => points.length > 0));
+    }
+    return landCells.get(key);
+}
+
+function isInPolygon(x, y, points) {
+    let inside = false;
+    for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+        const [xi, yi] = points[i];
+        const [xj, yj] = points[j];
+        if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) inside = !inside;
+    }
+    return inside;
+}
+
+function isOnLand(x, y) {
+    return landInCell(Math.floor(x / CELL_SIZE), Math.floor(y / CELL_SIZE))
+        .some(points => isInPolygon(x, y, points));
+}
+
+// Closest point to (x, y) on the line from (x1, y1) to (x2, y2)
+function closestPointOnLine(x, y, x1, y1, x2, y2) {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const lengthSquared = dx * dx + dy * dy;
+    const t = lengthSquared === 0 ? 0 : Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / lengthSquared));
+    const px = x1 + t * dx;
+    const py = y1 + t * dy;
+    return { x: px, y: py, distance: Math.hypot(x - px, y - py) };
+}
+
+// Closest point to (x, y) on a house wall
+function closestPointOnHouse(x, y, house) {
+    let closest = { distance: Infinity };
+    for (let i = 0, j = house.points.length - 1; i < house.points.length; j = i++) {
+        const point = closestPointOnLine(x, y, ...house.points[j], ...house.points[i]);
+        if (point.distance < closest.distance) closest = point;
+    }
+    return closest;
+}
+
+// Check if a circle overlaps with any house
+function overlapsHouse(x, y, radius) {
+    for (const house of itemsInArea(game.town.houses, x - radius, y - radius, x + radius, y + radius)) {
+        if (isInPolygon(x, y, house.points) || closestPointOnHouse(x, y, house).distance < radius) return true;
     }
     return false;
 }
 
 // Check if a position is outside all streets (not in the road)
-function isOutsideRoad(x, y, streetWidth) {
-    for (const street of game.town.streets) {
-        if (street.isVertical) {
-            // Vertical street
-            const streetX = street.x1;
-            const streetLeft = streetX - streetWidth / 2;
-            const streetRight = streetX + streetWidth / 2;
-            const streetTop = Math.min(street.y1, street.y2);
-            const streetBottom = Math.max(street.y1, street.y2);
-            
-            // Check if point is within street boundaries
-            if (x >= streetLeft && x <= streetRight && y >= streetTop && y <= streetBottom) {
-                return false; // Inside a street
-            }
-        } else {
-            // Horizontal street
-            const streetY = street.y1;
-            const streetTop = streetY - streetWidth / 2;
-            const streetBottom = streetY + streetWidth / 2;
-            const streetLeft = Math.min(street.x1, street.x2);
-            const streetRight = Math.max(street.x1, street.x2);
-            
-            // Check if point is within street boundaries
-            if (x >= streetLeft && x <= streetRight && y >= streetTop && y <= streetBottom) {
-                return false; // Inside a street
-            }
+function isOutsideRoad(x, y) {
+    for (const street of itemsInArea(game.town.streets, x, y, x, y)) {
+        if (closestPointOnLine(x, y, street.x1, street.y1, street.x2, street.y2).distance <= street.width / 2) {
+            return false;
         }
     }
-    return true; // Outside all streets
+    return true;
 }
 
-// Check if a position is near a street (outside the road but close to it)
-function isNearStreet(x, y, streetWidth) {
-    const maxDistanceFromStreet = 80; // Maximum distance from street edge to be considered "near"
+// Put the car at the chosen address, or in a random town
+function placeCarAtStart() {
+    const start = game.chosenStart || MALTA.starts[Math.floor(Math.random() * MALTA.starts.length)];
+    game.start = start;
+    game.car.x = start.x * MAP_SCALE;
+    game.car.y = start.y * MAP_SCALE;
+    game.car.angle = start.angle;
+    game.car.speed = 0;
+    game.car.vx = 0;
+    game.car.vy = 0;
+    game.car.steer = 0;
+    game.car.yawRate = 0;
+    game.car.stuckAt = null;
+    game.previous = null;
+    centerCamera();
+}
+
+function centerCamera() {
+    game.camera.x = game.car.x - canvas.width / 2;
+    game.camera.y = game.car.y - canvas.height / 2;
+}
+
+// Plain lowercase letters and digits, so "Hamrun" finds "Ħamrun"
+function normalizeText(text) {
+    return text.toLowerCase().replace(/['’]s\b/g, 's').replace(/ħ/g, 'h').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+// Words that say nothing about which street it is
+const COMMON_WORDS = new Set(['triq', 'street', 'st', 'road', 'rd', 'malta']);
+function searchWords(text) {
+    return normalizeText(text).split(' ').filter(word => word && !COMMON_WORDS.has(word));
+}
+
+let addressIndex = null;
+function getAddressIndex() {
+    addressIndex ??= MALTA.addresses.map(([name, area, otherNames, x, y, angle, network, numbers]) => ({
+        label: area ? `${name}, ${area}` : name,
+        isTown: !area,
+        nameWords: searchWords(name),
+        otherWords: searchWords(`${area} ${otherNames}`),
+        spot: { x, y, angle, network },
+        numbers
+    }));
+    return addressIndex;
+}
+
+// Find towns and streets, best match first. Returns [{name, note, x, y, angle, network}, ...]
+function searchAddresses(query, limit = 8) {
+    const words = searchWords(query);
+    if (words.length === 0) return [];
     
-    for (const street of game.town.streets) {
-        if (street.isVertical) {
-            // Vertical street
-            const streetX = street.x1;
-            const streetLeft = streetX - streetWidth / 2;
-            const streetRight = streetX + streetWidth / 2;
-            const streetTop = Math.min(street.y1, street.y2);
-            const streetBottom = Math.max(street.y1, street.y2);
-            
-            // Check if point is near this street (horizontally aligned and close)
-            if (y >= streetTop - maxDistanceFromStreet && y <= streetBottom + maxDistanceFromStreet) {
-                // Check if outside the street but close to it
-                const distFromLeft = streetLeft - x; // Positive if barrel is to the left of street
-                const distFromRight = x - streetRight; // Positive if barrel is to the right of street
-                
-                if ((distFromLeft > 0 && distFromLeft <= maxDistanceFromStreet) ||
-                    (distFromRight > 0 && distFromRight <= maxDistanceFromStreet)) {
-                    return true;
-                }
+    const matches = [];
+    for (const address of getAddressIndex()) {
+        let wordsInName = 0;
+        let houseNumber = null;
+        const isMatch = words.every(word => {
+            if (address.nameWords.some(w => w.startsWith(word))) {
+                wordsInName++;
+                return true;
             }
-        } else {
-            // Horizontal street
-            const streetY = street.y1;
-            const streetTop = streetY - streetWidth / 2;
-            const streetBottom = streetY + streetWidth / 2;
-            const streetLeft = Math.min(street.x1, street.x2);
-            const streetRight = Math.max(street.x1, street.x2);
-            
-            // Check if point is near this street (vertically aligned and close)
-            if (x >= streetLeft - maxDistanceFromStreet && x <= streetRight + maxDistanceFromStreet) {
-                // Check if outside the street but close to it
-                const distFromTop = streetTop - y; // Positive if barrel is above street
-                const distFromBottom = y - streetBottom; // Positive if barrel is below street
-                
-                if ((distFromTop > 0 && distFromTop <= maxDistanceFromStreet) ||
-                    (distFromBottom > 0 && distFromBottom <= maxDistanceFromStreet)) {
-                    return true;
-                }
+            if (address.otherWords.some(w => w.startsWith(word))) {
+                if (address.isTown) wordsInName++; // Another name of the town itself
+                return true;
             }
-        }
+            // A number that isn't part of the street name is a house number
+            if (!/^\d/.test(word) || houseNumber) return false;
+            houseNumber = word;
+            return true;
+        });
+        if (!isMatch || (houseNumber && words.length === 1)) continue;
+        
+        const house = houseNumber && address.numbers.find(([number]) =>
+            normalizeText(number).split(' ').includes(houseNumber));
+        matches.push({
+            // Prefer words in the name itself, towns, a known house number, and names without extra words
+            score: wordsInName * 10 + (address.isTown || house ? 5 : 0) - address.nameWords.length,
+            name: house ? `${house[0]} ${address.label}` : address.label,
+            note: houseNumber && !house ? `number ${houseNumber} is not on the map` : '',
+            ...(house ? { x: house[1], y: house[2], angle: house[3], network: house[4] } : address.spot)
+        });
     }
-    return false;
+    return matches.sort((a, b) => b.score - a.score).slice(0, limit);
 }
 
-// Initialize checkpoints - place them on streets/intersections
+// Start a new race at an address, or in a random town
+function startAt(address) {
+    game.chosenStart = address;
+    restartGame();
+}
+
+function setupAddressSearch() {
+    const form = document.getElementById('addressSearch');
+    const input = document.getElementById('addressInput');
+    const list = document.getElementById('addressResults');
+    const status = document.getElementById('addressStatus');
+    
+    const close = () => {
+        list.replaceChildren();
+        status.textContent = '';
+    };
+    const choose = address => {
+        close();
+        input.value = address ? address.name : '';
+        document.activeElement.blur(); // Give the keyboard back to the car
+        startAt(address);
+    };
+    
+    // Typing must not drive the car or start the race
+    form.addEventListener('keydown', (e) => {
+        e.stopPropagation();
+        if (e.key === 'Escape') close();
+    });
+    
+    input.addEventListener('input', () => {
+        close();
+        const results = searchAddresses(input.value);
+        if (results.length === 0 && input.value.trim().length > 2) status.textContent = 'No address found';
+        list.append(...results.map(address => {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = address.note ? `${address.name} (${address.note})` : address.name;
+            button.addEventListener('click', () => choose(address));
+            const item = document.createElement('li');
+            item.append(button);
+            return item;
+        }));
+    });
+    
+    form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const [best] = searchAddresses(input.value);
+        if (best) choose(best);
+        else status.textContent = 'No address found';
+    });
+    
+    document.getElementById('randomStart').addEventListener('click', () => choose(null));
+}
+
+// Initialize checkpoints - a chain of intersections, each a short drive from the previous one
 function initCheckpoints() {
-    if (!canvas) return;
-    
     game.checkpoints = [];
     game.currentCheckpointIndex = 0;
     
-    const checkpointRadius = 50;
-    const streetWidth = game.town.streets.length > 0 ? game.town.streets[0].width : 120;
+    const minDistance = 4000; // 200 m
+    const intersections = game.town.networks[game.start.network];
+    let previous = game.car;
     
-    // Use intersections as checkpoint locations (they're on streets)
-    const availableIntersections = [...game.town.intersections];
-    
-    // Shuffle and pick random intersections for checkpoints
-    for (let i = availableIntersections.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [availableIntersections[i], availableIntersections[j]] = [availableIntersections[j], availableIntersections[i]];
-    }
-    
-    // Select checkpoints, ensuring they're not too close to car start position
-    const carStartX = WORLD_WIDTH / 2;
-    const carStartY = WORLD_HEIGHT / 2;
-    const minDistanceFromStart = 200;
-    
-    let checkpointsAdded = 0;
-    for (const intersection of availableIntersections) {
-        if (checkpointsAdded >= game.totalCheckpoints) break;
-        
-        // Check distance from car start
-        const dx = intersection.x - carStartX;
-        const dy = intersection.y - carStartY;
-        const distance = Math.sqrt(dx * dx + dy * dy);
-        
-        if (distance >= minDistanceFromStart) {
-            // Check that checkpoint doesn't overlap with houses
-            let tooCloseToHouse = false;
-            for (const house of game.town.houses) {
-                const houseCenterX = house.x + house.width / 2;
-                const houseCenterY = house.y + house.height / 2;
-                const houseDx = intersection.x - houseCenterX;
-                const houseDy = intersection.y - houseCenterY;
-                const houseDistance = Math.sqrt(houseDx * houseDx + houseDy * houseDy);
-                
-                if (houseDistance < checkpointRadius + Math.max(house.width, house.height) / 2 + 20) {
-                    tooCloseToHouse = true;
-                    break;
-                }
-            }
-            
-            if (!tooCloseToHouse) {
-                game.checkpoints.push({
-                    x: intersection.x,
-                    y: intersection.y,
-                    radius: checkpointRadius,
-                    passed: false
-                });
-                checkpointsAdded++;
-            }
+    while (game.checkpoints.length < game.totalCheckpoints) {
+        // Within 500 m, or further away when there are few junctions around
+        let options = [];
+        for (let maxDistance = 10000; options.length === 0; maxDistance *= 2) {
+            options = intersections.filter(i => {
+                const distance = Math.hypot(i.x - previous.x, i.y - previous.y);
+                return distance >= minDistance && distance <= maxDistance &&
+                    game.checkpoints.every(c => Math.hypot(i.x - c.x, i.y - c.y) >= minDistance / 2);
+            });
         }
-    }
-    
-    // If we didn't get enough checkpoints, add some on street segments
-    while (checkpointsAdded < game.totalCheckpoints) {
-        const randomStreet = game.town.streets[Math.floor(Math.random() * game.town.streets.length)];
-        
-        let x, y;
-        if (randomStreet.isVertical) {
-            x = randomStreet.x1;
-            const startY = Math.min(randomStreet.y1, randomStreet.y2);
-            const endY = Math.max(randomStreet.y1, randomStreet.y2);
-            y = startY + Math.random() * (endY - startY);
-        } else {
-            y = randomStreet.y1;
-            const startX = Math.min(randomStreet.x1, randomStreet.x2);
-            const endX = Math.max(randomStreet.x1, randomStreet.x2);
-            x = startX + Math.random() * (endX - startX);
-        }
-        
-        // Check distance from car start
-        const dx = x - carStartX;
-        const dy = y - carStartY;
-        const distance = Math.sqrt(dx * dx + dy * dy);
-        
-        if (distance >= minDistanceFromStart) {
-            // Check that checkpoint doesn't overlap with houses
-            let tooCloseToHouse = false;
-            for (const house of game.town.houses) {
-                const houseCenterX = house.x + house.width / 2;
-                const houseCenterY = house.y + house.height / 2;
-                const houseDx = x - houseCenterX;
-                const houseDy = y - houseCenterY;
-                const houseDistance = Math.sqrt(houseDx * houseDx + houseDy * houseDy);
-                
-                if (houseDistance < checkpointRadius + Math.max(house.width, house.height) / 2 + 20) {
-                    tooCloseToHouse = true;
-                    break;
-                }
-            }
-            
-            if (!tooCloseToHouse) {
-                game.checkpoints.push({
-                    x: x,
-                    y: y,
-                    radius: checkpointRadius,
-                    passed: false
-                });
-                checkpointsAdded++;
-            }
-        }
+        const { x, y } = options[Math.floor(Math.random() * options.length)];
+        previous = { x, y, radius: 50, passed: false };
+        game.checkpoints.push(previous);
     }
 }
 
@@ -532,8 +603,8 @@ function getCheckpointIndicatorPosition(checkpoint) {
     const margin = 30; // Distance from edge
     const leftEdge = margin;
     const rightEdge = canvas.width - margin;
-    const topEdge = margin;
-    const bottomEdge = canvas.height - margin;
+    const topEdge = game.hud.top + margin;
+    const bottomEdge = canvas.height - game.hud.bottom - margin;
     
     // Calculate where the ray from center intersects the screen edges
     const cosAngle = Math.cos(angle);
@@ -630,6 +701,7 @@ function drawUI() {
     ctx.save();
     
     // Draw timer
+    const top = game.hud.scoresTop;
     if (game.startTime) {
         // Calculate elapsed time - use gameOverTime/gameWonTime if game ended, otherwise current time
         let endTime = Date.now();
@@ -644,14 +716,14 @@ function drawUI() {
         const timeString = `${minutes}:${seconds.padStart(5, '0')}`;
         
         ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
-        ctx.fillRect(10, 10, 150, 50);
+        ctx.fillRect(10, top, 150, 50);
         
         ctx.fillStyle = '#FFFFFF';
         ctx.font = 'bold 24px Arial';
         ctx.textAlign = 'left';
         ctx.textBaseline = 'top';
-        ctx.fillText('Time:', 15, 15);
-        ctx.fillText(timeString, 15, 35);
+        ctx.fillText('Time:', 15, top + 5);
+        ctx.fillText(timeString, 15, top + 25);
     }
     
     // Draw checkpoint progress
@@ -661,13 +733,13 @@ function drawUI() {
         const progressText = `Checkpoints: ${passedCount} / ${totalCount}`;
         
         ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
-        ctx.fillRect(10, 70, 200, 40);
+        ctx.fillRect(10, top + 60, 200, 40);
         
         ctx.fillStyle = '#FFFFFF';
         ctx.font = 'bold 20px Arial';
         ctx.textAlign = 'left';
         ctx.textBaseline = 'top';
-        ctx.fillText(progressText, 15, 75);
+        ctx.fillText(progressText, 15, top + 65);
         
         // Draw checkpoint indicator if current checkpoint is off-screen
         if (game.checkpoints.length > 0 && game.currentCheckpointIndex < game.checkpoints.length) {
@@ -682,151 +754,48 @@ function drawUI() {
     ctx.restore();
 }
 
-// Initialize barrels
+// Initialize barrels - next to streets along the course
 function initBarrels() {
-    if (!canvas) return;
-    
     game.barrels = [];
-    const barrelCount = 60; // More barrels since they're smaller and clustered
-    const barrelRadius = 13; // Half of previous size (27 -> 13)
-    const streetWidth = game.town.streets.length > 0 ? game.town.streets[0].width : 120;
+    const barrelCount = 60;
+    const barrelRadius = 13;
+    const spread = 2000; // How far from the straight line between checkpoints barrels can be
+    const course = [{ x: game.car.x, y: game.car.y }, ...game.checkpoints];
     
-    // Place barrels in clusters near streets
-    const clustersPerStreet = 3; // Number of clusters per street segment
-    const barrelsPerCluster = 3; // Number of barrels per cluster
-    
-    // Create clusters along streets
-    for (const street of game.town.streets) {
-        // Skip intersections to avoid clutter
-        const isIntersection = game.town.intersections.some(i => 
-            (street.isVertical && Math.abs(i.x - street.x1) < 1) ||
-            (!street.isVertical && Math.abs(i.y - street.y1) < 1)
-        );
+    for (let attempts = 0; attempts < 5000 && game.barrels.length < barrelCount; attempts++) {
+        // Random spot along the course, then a random street close to it
+        const leg = Math.floor(Math.random() * (course.length - 1));
+        const t = Math.random();
+        const nearX = course[leg].x + t * (course[leg + 1].x - course[leg].x) + (Math.random() - 0.5) * 2 * spread;
+        const nearY = course[leg].y + t * (course[leg + 1].y - course[leg].y) + (Math.random() - 0.5) * 2 * spread;
+        const streets = [...itemsInArea(game.town.streets, nearX - 200, nearY - 200, nearX + 200, nearY + 200)];
+        if (streets.length === 0) continue;
+        const street = streets[Math.floor(Math.random() * streets.length)];
         
-        if (isIntersection) continue;
+        // Random spot along that street, just outside one of its edges
+        const dx = street.x2 - street.x1;
+        const dy = street.y2 - street.y1;
+        const length = Math.hypot(dx, dy);
+        if (length === 0) continue;
+        const along = Math.random();
+        const side = Math.random() < 0.5 ? -1 : 1;
+        const offset = side * (street.width / 2 + 20 + Math.random() * 40); // 20-60 pixels outside the road
+        const x = street.x1 + along * dx - offset * dy / length;
+        const y = street.y1 + along * dy + offset * dx / length;
         
-        // Determine street length and segment it
-        let streetLength, startPos, endPos;
-        if (street.isVertical) {
-            startPos = Math.min(street.y1, street.y2);
-            endPos = Math.max(street.y1, street.y2);
-            streetLength = endPos - startPos;
-        } else {
-            startPos = Math.min(street.x1, street.x2);
-            endPos = Math.max(street.x1, street.x2);
-            streetLength = endPos - startPos;
-        }
+        const tooCloseToCar = Math.hypot(x - game.car.x, y - game.car.y) < 300;
+        if (tooCloseToCar || !isOutsideRoad(x, y) || !isOnLand(x, y) || overlapsHouse(x, y, barrelRadius + 5)) continue;
         
-        // Create clusters along this street
-        for (let cluster = 0; cluster < clustersPerStreet; cluster++) {
-            // Random position along the street
-            const t = 0.2 + Math.random() * 0.6; // Avoid very start/end (20-80% along)
-            const clusterPos = startPos + t * streetLength;
-            
-            // Place barrels in a cluster around this position (closer together)
-            const clusterCenterX = street.isVertical ? street.x1 : clusterPos;
-            const clusterCenterY = street.isVertical ? clusterPos : street.y1;
-            const side = Math.random() < 0.5 ? -1 : 1; // Pick one side for the whole cluster
-            
-            for (let barrel = 0; barrel < barrelsPerCluster; barrel++) {
-                let x, y;
-                let attempts = 0;
-                let validPosition = false;
-                
-                do {
-                    if (street.isVertical) {
-                        // Vertical street - place outside left or right edge
-                        const offsetFromEdge = 20 + Math.random() * 40; // 20-60 pixels outside the road
-                        x = clusterCenterX + (side * (streetWidth / 2 + offsetFromEdge));
-                        // Tighter cluster spread - barrels closer together
-                        y = clusterCenterY + (Math.random() - 0.5) * 20; // Reduced from 40 to 20
-                    } else {
-                        // Horizontal street - place outside top or bottom edge
-                        const offsetFromEdge = 20 + Math.random() * 40; // 20-60 pixels outside the road
-                        x = clusterCenterX + (Math.random() - 0.5) * 20; // Reduced from 40 to 20
-                        y = clusterCenterY + (side * (streetWidth / 2 + offsetFromEdge));
-                    }
-                    
-                    attempts++;
-                    
-                    // Check if position is valid (outside road, not in house, near street)
-                    const tooCloseToCar = Math.abs(x - game.car.x) < 150 || Math.abs(y - game.car.y) < 150;
-                    const inHouse = barrelOverlapsHouse(x, y, barrelRadius);
-                    const outsideRoad = isOutsideRoad(x, y, streetWidth);
-                    const nearStreet = isNearStreet(x, y, streetWidth);
-                    
-                    validPosition = !tooCloseToCar && !inHouse && outsideRoad && nearStreet;
-                } while (attempts < 50 && !validPosition);
-                
-                // Only add barrel if we found a valid position
-                if (validPosition) {
-                    game.barrels.push({
-                        x: x,
-                        y: y,
-                        radius: barrelRadius,
-                        exploded: false,
-                        vx: 0, // Velocity X
-                        vy: 0, // Velocity Y
-                        mass: 1.0,
-                        friction: 0.95 // Friction coefficient (0.95 = 5% speed loss per frame)
-                    });
-                }
-            }
-        }
-    }
-    
-    // Add some additional random barrels near streets if we didn't get enough
-    while (game.barrels.length < barrelCount) {
-        let x, y;
-        let attempts = 0;
-        let validPosition = false;
-        
-        do {
-            // Pick a random street
-            const randomStreet = game.town.streets[Math.floor(Math.random() * game.town.streets.length)];
-            
-            if (randomStreet.isVertical) {
-                const streetX = randomStreet.x1;
-                const streetTop = Math.min(randomStreet.y1, randomStreet.y2);
-                const streetBottom = Math.max(randomStreet.y1, randomStreet.y2);
-                const side = Math.random() < 0.5 ? -1 : 1;
-                const offsetFromEdge = 20 + Math.random() * 40; // Outside the road
-                x = streetX + (side * (streetWidth / 2 + offsetFromEdge));
-                y = streetTop + Math.random() * (streetBottom - streetTop);
-            } else {
-                const streetY = randomStreet.y1;
-                const streetLeft = Math.min(randomStreet.x1, randomStreet.x2);
-                const streetRight = Math.max(randomStreet.x1, randomStreet.x2);
-                const side = Math.random() < 0.5 ? -1 : 1;
-                const offsetFromEdge = 20 + Math.random() * 40; // Outside the road
-                x = streetLeft + Math.random() * (streetRight - streetLeft);
-                y = streetY + (side * (streetWidth / 2 + offsetFromEdge));
-            }
-            
-            attempts++;
-            
-            const tooCloseToCar = Math.abs(x - game.car.x) < 150 || Math.abs(y - game.car.y) < 150;
-            const inHouse = barrelOverlapsHouse(x, y, barrelRadius);
-            const outsideRoad = isOutsideRoad(x, y, streetWidth);
-            const nearStreet = isNearStreet(x, y, streetWidth);
-            
-            validPosition = !tooCloseToCar && !inHouse && outsideRoad && nearStreet;
-        } while (attempts < 100 && !validPosition);
-        
-        if (validPosition) {
-            game.barrels.push({
-                x: x,
-                y: y,
-                radius: barrelRadius,
-                exploded: false,
-                vx: 0,
-                vy: 0,
-                mass: 1.0,
-                friction: 0.95
-            });
-        } else {
-            break; // Can't find more valid positions
-        }
+        game.barrels.push({
+            x: x,
+            y: y,
+            radius: barrelRadius,
+            exploded: false,
+            vx: 0, // Velocity X
+            vy: 0, // Velocity Y
+            mass: 1.0,
+            friction: 0.95 // Friction coefficient (0.95 = 5% speed loss per frame)
+        });
     }
 }
 
@@ -1170,68 +1139,94 @@ function handleCarBarrelCollision(car, barrel) {
     }
 }
 
-// Check collision between car and house (axis-aligned bounding box)
-function checkCarHouseCollision(car, house) {
-    // Use a circular approximation for the car for simpler collision
-    const carRadius = Math.max(car.width, car.height) / 2;
-    const carCenterX = car.x;
-    const carCenterY = car.y;
-    
-    // House bounding box
-    const houseLeft = house.x;
-    const houseRight = house.x + house.width;
-    const houseTop = house.y;
-    const houseBottom = house.y + house.height;
-    
-    // Find the closest point on the house rectangle to the car center
-    const closestX = Math.max(houseLeft, Math.min(carCenterX, houseRight));
-    const closestY = Math.max(houseTop, Math.min(carCenterY, houseBottom));
-    
-    // Calculate distance from car center to closest point
-    const dx = carCenterX - closestX;
-    const dy = carCenterY - closestY;
-    const distance = Math.sqrt(dx * dx + dy * dy);
-    
-    return distance < carRadius;
+// Find what stops the car at a position: null if it can be there, otherwise the direction pointing away from it.
+// The car is two circles, front and back, so it can drive close alongside walls.
+function findObstacle(car, x, y, angle = car.angle) {
+    const radius = car.width / 2;
+    const offset = car.height / 2 - radius;
+    const dx = Math.sin(angle) * offset;
+    const dy = -Math.cos(angle) * offset;
+    return findCircleObstacle(car, x + dx, y + dy, radius) || findCircleObstacle(car, x - dx, y - dy, radius);
 }
 
-// Handle car-house collision
-function handleCarHouseCollision(car, house) {
-    if (!checkCarHouseCollision(car, house)) return;
-    
-    // Calculate collision normal
-    const carCenterX = car.x;
-    const carCenterY = car.y;
-    const houseLeft = house.x;
-    const houseRight = house.x + house.width;
-    const houseTop = house.y;
-    const houseBottom = house.y + house.height;
-    
-    // Find closest point on house
-    const closestX = Math.max(houseLeft, Math.min(carCenterX, houseRight));
-    const closestY = Math.max(houseTop, Math.min(carCenterY, houseBottom));
-    
-    const dx = carCenterX - closestX;
-    const dy = carCenterY - closestY;
-    const distance = Math.sqrt(dx * dx + dy * dy);
-    
-    if (distance === 0) return; // Avoid division by zero
-    
-    const carRadius = Math.max(car.width, car.height) / 2;
-    const overlap = carRadius - distance;
-    
-    if (overlap > 0) {
-        // Normalize collision vector
-        const nx = dx / distance;
-        const ny = dy / distance;
-        
-        // Push car out of house
-        car.x += nx * overlap;
-        car.y += ny * overlap;
-        
-        // Slow down car significantly when hitting a house
-        car.speed *= 0.3;
+// The road surface is always free, because widened streets, bridges and archways overlap houses and sea.
+function findCircleObstacle(car, x, y, radius) {
+    let road = { distance: Infinity };
+    for (const street of itemsInArea(game.town.streets, x, y, x, y)) {
+        const point = closestPointOnLine(x, y, street.x1, street.y1, street.x2, street.y2);
+        if (point.distance <= street.width / 2 - radius) return null;
+        if (point.distance < road.distance) road = point;
     }
+    
+    let inside = !isOnLand(x, y);
+    let wall = { distance: radius };
+    for (const house of itemsInArea(game.town.houses, x - radius, y - radius, x + radius, y + radius)) {
+        if (isInPolygon(x, y, house.points)) inside = true;
+        const point = closestPointOnHouse(x, y, house);
+        if (point.distance < wall.distance) wall = point;
+    }
+    
+    if (inside) {
+        // Drove off a road into a house or the sea: back towards the road, or back where the car came from
+        if (road.distance < Infinity) return { nx: (road.x - x) / road.distance, ny: (road.y - y) / road.distance };
+        const speed = Math.hypot(car.vx, car.vy) || 1;
+        return { nx: -car.vx / speed, ny: -car.vy / speed };
+    }
+    if (wall.distance >= radius) return null;
+    if (wall.distance === 0) return { nx: 0, ny: 0 };
+    return { nx: (x - wall.x) / wall.distance, ny: (y - wall.y) / wall.distance };
+}
+
+// Move and turn the car, sliding along whatever it hits
+function moveCar(car) {
+    const angle = car.angle + car.yawRate;
+    const hit = findObstacle(car, car.x + car.vx, car.y + car.vy, angle);
+    let move = [car.vx, car.vy, angle];
+    if (hit) {
+        // Bounce back at half speed, but keep most of the speed along the wall
+        const intoWall = Math.min(0, car.vx * hit.nx + car.vy * hit.ny);
+        car.vx = (car.vx - 1.5 * intoWall * hit.nx) * 0.97;
+        car.vy = (car.vy - 1.5 * intoWall * hit.ny) * 0.97;
+        car.speed = Math.hypot(car.vx, car.vy);
+        move = [
+            [car.vx, car.vy, angle],
+            [car.vx + 2 * hit.nx, car.vy + 2 * hit.ny, angle], // Nudged off the wall, so the car can turn away
+            [car.vx, car.vy, car.angle]
+        ].find(([dx, dy, a]) => !findObstacle(car, car.x + dx, car.y + dy, a));
+        if (!move) {
+            car.yawRate = 0;
+            return;
+        }
+    }
+    car.x += move[0];
+    car.y += move[1];
+    car.angle = move[2];
+}
+
+// Closest point on the middle of any street
+function closestRoadPoint(x, y) {
+    for (let range = 500; ; range *= 2) {
+        let closest = { distance: Infinity };
+        for (const street of itemsInArea(game.town.streets, x - range, y - range, x + range, y + range)) {
+            const point = closestPointOnLine(x, y, street.x1, street.y1, street.x2, street.y2);
+            if (point.distance < closest.distance) closest = point;
+        }
+        if (closest.distance <= range) return closest;
+    }
+}
+
+// The car can get wedged in a gap of its own width. After 3 seconds of trying to
+// drive without getting anywhere, put it back on the road
+function freeStuckCar(car, keys) {
+    if (!car.stuckAt || Math.hypot(car.x - car.stuckAt.x, car.y - car.stuckAt.y) > 20) {
+        car.stuckAt = { x: car.x, y: car.y };
+        car.stuckSteps = 0;
+    }
+    if (keys.w || keys.s) car.stuckSteps++;
+    if (car.stuckSteps < 180) return;
+    
+    const { x, y } = closestRoadPoint(car.x, car.y);
+    Object.assign(car, { x, y, vx: 0, vy: 0, speed: 0, yawRate: 0, stuckAt: null });
 }
 
 // Check collision between two barrels
@@ -1273,216 +1268,84 @@ function checkBarrelBarrelCollision(barrel1, barrel2) {
     }
 }
 
-// Draw background (town with streets and houses)
+// Add a polygon to the current drawing path
+function tracePolygon(points) {
+    points.forEach(([x, y], i) => {
+        if (i === 0) ctx.moveTo(x - game.camera.x, y - game.camera.y);
+        else ctx.lineTo(x - game.camera.x, y - game.camera.y);
+    });
+    ctx.closePath();
+}
+
+// Draw background (sea, land, houses and streets)
 function drawBackground() {
     if (!ctx || !canvas) return;
     
-    // Draw grass background
-    ctx.fillStyle = '#2d5016';
+    const left = game.camera.x;
+    const top = game.camera.y;
+    const right = left + canvas.width;
+    const bottom = top + canvas.height;
+    
+    // Draw sea, then land on top
+    ctx.fillStyle = '#1f6f9f';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = '#2d5016';
+    for (let cx = Math.floor(left / CELL_SIZE); cx <= Math.floor(right / CELL_SIZE); cx++) {
+        for (let cy = Math.floor(top / CELL_SIZE); cy <= Math.floor(bottom / CELL_SIZE); cy++) {
+            ctx.beginPath();
+            landInCell(cx, cy).forEach(tracePolygon);
+            ctx.fill();
+        }
+    }
     
     // Draw visible houses first (so streets appear on top)
-    game.town.houses.forEach(house => {
-        if (!isVisible(house.x, house.y, Math.max(house.width, house.height))) return;
-        
-        const screen = worldToScreen(house.x, house.y);
-        
-        // House base
+    ctx.strokeStyle = '#000000';
+    ctx.lineWidth = 2;
+    for (const house of itemsInArea(game.town.houses, left, top, right, bottom)) {
         ctx.fillStyle = house.color;
-        ctx.fillRect(screen.x, screen.y, house.width, house.height);
-        
-        // House roof (triangle)
-        ctx.fillStyle = '#8B0000';
         ctx.beginPath();
-        ctx.moveTo(screen.x, screen.y);
-        ctx.lineTo(screen.x + house.width / 2, screen.y - house.height * 0.3);
-        ctx.lineTo(screen.x + house.width, screen.y);
-        ctx.closePath();
+        tracePolygon(house.points);
         ctx.fill();
-        
-        // House door
-        ctx.fillStyle = '#654321';
-        const doorWidth = house.width * 0.2;
-        const doorHeight = house.height * 0.4;
-        ctx.fillRect(
-            screen.x + house.width / 2 - doorWidth / 2,
-            screen.y + house.height - doorHeight,
-            doorWidth,
-            doorHeight
-        );
-        
-        // House windows
-        ctx.fillStyle = '#87CEEB';
-        const windowSize = house.width * 0.15;
-        ctx.fillRect(screen.x + house.width * 0.2, screen.y + house.height * 0.2, windowSize, windowSize);
-        ctx.fillRect(screen.x + house.width * 0.7, screen.y + house.height * 0.2, windowSize, windowSize);
-        
-        // Window frames
-        ctx.strokeStyle = '#654321';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(screen.x + house.width * 0.2, screen.y + house.height * 0.2, windowSize, windowSize);
-        ctx.strokeRect(screen.x + house.width * 0.7, screen.y + house.height * 0.2, windowSize, windowSize);
-        
-        // House outline
-        ctx.strokeStyle = '#000000';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(screen.x, screen.y, house.width, house.height);
-    });
+        ctx.stroke();
+    }
     
-    // Draw streets first
-    game.town.streets.forEach(street => {
-        // Check if street is visible (account for street width)
-        const halfWidth = street.width / 2;
-        let minX, maxX, minY, maxY;
-        
-        if (street.isVertical) {
-            // Vertical street - expand horizontally by half width
-            minX = Math.min(street.x1, street.x2) - halfWidth;
-            maxX = Math.max(street.x1, street.x2) + halfWidth;
-            minY = Math.min(street.y1, street.y2);
-            maxY = Math.max(street.y1, street.y2);
-        } else {
-            // Horizontal street - expand vertically by half width
-            minX = Math.min(street.x1, street.x2);
-            maxX = Math.max(street.x1, street.x2);
-            minY = Math.min(street.y1, street.y2) - halfWidth;
-            maxY = Math.max(street.y1, street.y2) + halfWidth;
-        }
-        
-        if (maxX < game.camera.x || minX > game.camera.x + canvas.width ||
-            maxY < game.camera.y || minY > game.camera.y + canvas.height) {
-            return; // Street not visible
-        }
-        
-        const screen1 = worldToScreen(street.x1, street.y1);
-        const screen2 = worldToScreen(street.x2, street.y2);
-        
-        // Draw street (asphalt)
-        ctx.fillStyle = '#333333';
-        if (street.isVertical) {
-            // Vertical street
-            ctx.fillRect(
-                screen1.x - street.width / 2,
-                Math.min(screen1.y, screen2.y),
-                street.width,
-                Math.abs(screen2.y - screen1.y)
-            );
-        } else {
-            // Horizontal street
-            ctx.fillRect(
-                Math.min(screen1.x, screen2.x),
-                screen1.y - street.width / 2,
-                Math.abs(screen2.x - screen1.x),
-                street.width
-            );
-        }
-        
-        // Draw road markings (center line) - skip intersections
-        ctx.strokeStyle = '#ffff00';
-        ctx.lineWidth = 3;
-        ctx.setLineDash([20, 20]);
-        
-        if (street.isVertical) {
-            // Draw center line in segments, skipping intersections
-            const intersectionsOnStreet = game.town.intersections
-                .filter(i => Math.abs(i.x - street.x1) < 1)
-                .map(i => worldToScreen(i.x, i.y).y)
-                .sort((a, b) => a - b);
-            
-            let startY = Math.min(screen1.y, screen2.y);
-            for (let i = 0; i <= intersectionsOnStreet.length; i++) {
-                const endY = i < intersectionsOnStreet.length 
-                    ? intersectionsOnStreet[i] - street.width / 2
-                    : Math.max(screen1.y, screen2.y);
-                
-                if (endY > startY + 10) {
-                    ctx.beginPath();
-                    ctx.moveTo(screen1.x, startY);
-                    ctx.lineTo(screen1.x, endY);
-                    ctx.stroke();
-                }
-                
-                if (i < intersectionsOnStreet.length) {
-                    startY = intersectionsOnStreet[i] + street.width / 2;
-                }
-            }
-        } else {
-            // Draw center line in segments, skipping intersections
-            const intersectionsOnStreet = game.town.intersections
-                .filter(i => Math.abs(i.y - street.y1) < 1)
-                .map(i => worldToScreen(i.x, i.y).x)
-                .sort((a, b) => a - b);
-            
-            let startX = Math.min(screen1.x, screen2.x);
-            for (let i = 0; i <= intersectionsOnStreet.length; i++) {
-                const endX = i < intersectionsOnStreet.length 
-                    ? intersectionsOnStreet[i] - street.width / 2
-                    : Math.max(screen1.x, screen2.x);
-                
-                if (endX > startX + 10) {
-                    ctx.beginPath();
-                    ctx.moveTo(startX, screen1.y);
-                    ctx.lineTo(endX, screen1.y);
-                    ctx.stroke();
-                }
-                
-                if (i < intersectionsOnStreet.length) {
-                    startX = intersectionsOnStreet[i] + street.width / 2;
-                }
-            }
-        }
-        
-        ctx.setLineDash([]);
-        
-        // Draw road edges
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 2;
-        if (street.isVertical) {
-            // Vertical street edges
+    // Draw all road edges before the asphalt, so edges don't cross other streets
+    const streets = itemsInArea(game.town.streets, left, top, right, bottom);
+    const drawStreets = (color, extraWidth) => {
+        ctx.strokeStyle = color;
+        ctx.lineCap = 'round';
+        for (const street of streets) {
+            ctx.lineWidth = street.width + extraWidth;
             ctx.beginPath();
-            ctx.moveTo(screen1.x - street.width / 2, Math.min(screen1.y, screen2.y));
-            ctx.lineTo(screen1.x - street.width / 2, Math.max(screen1.y, screen2.y));
-            ctx.moveTo(screen1.x + street.width / 2, Math.min(screen1.y, screen2.y));
-            ctx.lineTo(screen1.x + street.width / 2, Math.max(screen1.y, screen2.y));
-            ctx.stroke();
-        } else {
-            // Horizontal street edges
-            ctx.beginPath();
-            ctx.moveTo(Math.min(screen1.x, screen2.x), screen1.y - street.width / 2);
-            ctx.lineTo(Math.max(screen1.x, screen2.x), screen1.y - street.width / 2);
-            ctx.moveTo(Math.min(screen1.x, screen2.x), screen1.y + street.width / 2);
-            ctx.lineTo(Math.max(screen1.x, screen2.x), screen1.y + street.width / 2);
+            ctx.moveTo(street.x1 - left, street.y1 - top);
+            ctx.lineTo(street.x2 - left, street.y2 - top);
             ctx.stroke();
         }
-    });
+        ctx.lineCap = 'butt';
+    };
+    drawStreets('#ffffff', 4);
+    drawStreets('#333333', 0);
     
-    // Draw intersections on top to clean up the crossing
-    game.town.intersections.forEach(intersection => {
-        if (!isVisible(intersection.x, intersection.y, 50)) return;
-        
-        const screen = worldToScreen(intersection.x, intersection.y);
-        // Get street width from first street (all streets have same width)
-        const streetWidth = game.town.streets.length > 0 ? game.town.streets[0].width : 120;
-        
-        // Draw intersection as a clean square (covers the crossing)
-        ctx.fillStyle = '#333333';
-        ctx.fillRect(
-            screen.x - streetWidth / 2,
-            screen.y - streetWidth / 2,
-            streetWidth,
-            streetWidth
-        );
-        
-        // Draw intersection border
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(
-            screen.x - streetWidth / 2,
-            screen.y - streetWidth / 2,
-            streetWidth,
-            streetWidth
-        );
-    });
+    // Draw road markings (center line)
+    ctx.strokeStyle = '#ffff00';
+    ctx.lineWidth = 3;
+    ctx.setLineDash([20, 20]);
+    for (const street of streets) {
+        ctx.lineDashOffset = street.dashOffset;
+        ctx.beginPath();
+        ctx.moveTo(street.x1 - left, street.y1 - top);
+        ctx.lineTo(street.x2 - left, street.y2 - top);
+        ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    
+    // Cover the markings where streets cross
+    ctx.fillStyle = '#333333';
+    for (const intersection of itemsInArea(game.town.intersections, left, top, right, bottom)) {
+        ctx.beginPath();
+        ctx.arc(intersection.x - left, intersection.y - top, intersection.radius, 0, Math.PI * 2);
+        ctx.fill();
+    }
 }
 
 // Draw car (top-down view)
@@ -1547,35 +1410,10 @@ function drawCar() {
 function updateCamera() {
     if (!canvas) return;
     
-    const car = game.car;
-    const carScreenX = car.x - game.camera.x;
-    const carScreenY = car.y - game.camera.y;
-    
-    // Calculate desired camera position (centered on car)
-    let desiredCameraX = car.x - canvas.width / 2;
-    let desiredCameraY = car.y - canvas.height / 2;
-    
-    // Check if car is near edges and adjust camera accordingly
-    const edgeThreshold = CAMERA_EDGE_THRESHOLD;
-    const scrollSpeed = 3; // How fast camera scrolls
-    
-    // Horizontal scrolling
-    if (carScreenX < edgeThreshold) {
-        // Car near left edge, scroll left
-        desiredCameraX = car.x - edgeThreshold;
-    } else if (carScreenX > canvas.width - edgeThreshold) {
-        // Car near right edge, scroll right
-        desiredCameraX = car.x - (canvas.width - edgeThreshold);
-    }
-    
-    // Vertical scrolling
-    if (carScreenY < edgeThreshold) {
-        // Car near top edge, scroll up
-        desiredCameraY = car.y - edgeThreshold;
-    } else if (carScreenY > canvas.height - edgeThreshold) {
-        // Car near bottom edge, scroll down
-        desiredCameraY = car.y - (canvas.height - edgeThreshold);
-    }
+    // Look ahead of the car, further when it goes faster
+    const lookAhead = 25;
+    const desiredCameraX = game.car.x + game.car.vx * lookAhead - canvas.width / 2;
+    const desiredCameraY = game.car.y + game.car.vy * lookAhead - canvas.height / 2;
     
     // Smoothly move camera towards desired position
     game.camera.x += (desiredCameraX - game.camera.x) * 0.1;
@@ -1584,6 +1422,50 @@ function updateCamera() {
     // Clamp camera to world bounds
     game.camera.x = Math.max(0, Math.min(WORLD_WIDTH - canvas.width, game.camera.x));
     game.camera.y = Math.max(0, Math.min(WORLD_HEIGHT - canvas.height, game.camera.y));
+}
+
+function clamp(value, limit) {
+    return Math.max(-limit, Math.min(limit, value));
+}
+
+// Work out the car's new velocity and turning from the controls
+function updateHandling(car, keys) {
+    // Split the velocity into forward and sideways, seen from the car
+    const sin = Math.sin(car.angle);
+    const cos = Math.cos(car.angle);
+    let forward = car.vx * sin - car.vy * cos;
+    let sideways = car.vx * cos + car.vy * sin;
+    const speed = Math.hypot(forward, sideways);
+    
+    // Throttle, brakes and reverse. The engine pulls less near top speed
+    if (keys.w && forward < 0) forward = Math.min(0, forward + car.braking);
+    else if (keys.w) forward += car.acceleration * (1 - (forward / car.maxSpeed) ** 2);
+    else if (keys.s && forward > 0) forward = Math.max(0, forward - car.braking);
+    else if (keys.s) forward -= car.reverseAcceleration * (1 - (forward / car.maxReverseSpeed) ** 2);
+    else forward -= clamp(forward, car.rolling + 0.004 * Math.abs(forward));
+    if (keys.space) forward -= clamp(forward, car.handbraking);
+    
+    // The wheels take a moment to turn, so short taps give small corrections
+    const targetSteer = ((keys.d ? 1 : 0) - (keys.a ? 1 : 0)) * car.maxSteer;
+    car.steer += clamp(targetSteer - car.steer, car.steerSpeed);
+    
+    // Turn with the front wheels, but no faster than the tires can hold.
+    // The handbrake lets the back swing out further
+    const swing = keys.space ? 2.2 * (1 - Math.abs(sideways) / Math.max(speed, 1)) : 1; // Less when already sideways
+    const turnLimit = car.grip * swing / Math.max(speed, 1);
+    let turn = clamp(forward / car.wheelBase * Math.tan(car.steer), turnLimit);
+    // Without the handbrake a sliding car straightens itself out
+    if (!keys.space) turn += 0.03 * sideways / Math.max(speed, 1);
+    car.yawRate += (turn - car.yawRate) * 0.2;
+    
+    // The tires stop sideways movement up to their grip, the rest is a slide
+    const isSliding = Math.abs(sideways) > 1;
+    const grip = keys.space ? car.handbrakeGrip : isSliding ? car.slideGrip : car.grip;
+    sideways -= clamp(sideways, grip);
+    
+    car.vx = forward * sin + sideways * cos;
+    car.vy = -forward * cos + sideways * sin;
+    car.speed = Math.hypot(car.vx, car.vy);
 }
 
 // Update game state
@@ -1595,202 +1477,14 @@ function update() {
     
     if (!game.gameStarted || game.gameOver || game.gameWon) return;
     
-    // Handle rotation (only when moving)
-    if (Math.abs(car.speed) > 0.01) {
-        // Increase rotation speed when handbrake is active for better drifting
-        // But not too much to prevent over-spinning
-        const baseRotationSpeed = car.rotationSpeed;
-        let rotationSpeed = baseRotationSpeed;
-        
-        const isTurning = game.keys.a || game.keys.d;
-        const isDrifting = game.keys.space && isTurning && car.speed > 0.5;
-        
-        if (game.keys.space) {
-            if (isDrifting) {
-                // Moderate rotation increase during drift - allows car to rotate
-                // while velocity maintains direction (creating slip angle)
-                const speedFactor = Math.min(car.speed / car.maxSpeed, 1.0);
-                rotationSpeed = baseRotationSpeed * (1.8 + 0.7 * speedFactor); // 1.8x to 2.5x
-            } else {
-                // Just handbrake, not drifting - slight rotation increase
-                rotationSpeed = baseRotationSpeed * 1.3;
-            }
-        }
-        
-        if (game.keys.a) {
-            car.angle -= rotationSpeed;
-        }
-        if (game.keys.d) {
-            car.angle += rotationSpeed;
-        }
-    }
-    
-    // Calculate forward direction based on car angle
-    const forwardVx = Math.sin(car.angle);
-    const forwardVy = -Math.cos(car.angle);
-    
-    // Get current velocity magnitude
-    const currentSpeed = Math.sqrt(car.vx * car.vx + car.vy * car.vy);
-    
-    // Determine desired direction based on input
-    let desiredVx, desiredVy;
-    if (game.keys.w) {
-        // Moving forward
-        desiredVx = forwardVx;
-        desiredVy = forwardVy;
-    } else if (game.keys.s) {
-        // Moving backward
-        desiredVx = -forwardVx;
-        desiredVy = -forwardVy;
-    } else {
-        // No input - determine from current velocity direction
-        if (currentSpeed > 0.01) {
-            desiredVx = car.vx / currentSpeed;
-            desiredVy = car.vy / currentSpeed;
-            // Check if we're moving more backward than forward relative to car
-            const dotProduct = desiredVx * forwardVx + desiredVy * forwardVy;
-            if (dotProduct < 0) {
-                // Moving backward, so desired direction is backward
-                desiredVx = -forwardVx;
-                desiredVy = -forwardVy;
-            } else {
-                // Moving forward
-                desiredVx = forwardVx;
-                desiredVy = forwardVy;
-            }
-        } else {
-            desiredVx = forwardVx;
-            desiredVy = forwardVy;
-        }
-    }
-    
-    // Apply acceleration force directly to velocity when keys are pressed
-    if (game.keys.w) {
-        // Accelerate forward
-        car.vx += forwardVx * car.acceleration;
-        car.vy += forwardVy * car.acceleration;
-    } else if (game.keys.s) {
-        // Accelerate backward (with reduced acceleration)
-        car.vx -= forwardVx * car.reverseAcceleration;
-        car.vy -= forwardVy * car.reverseAcceleration;
-    }
-    
-    // Update car.speed for tracking (based on actual velocity)
-    car.speed = Math.sqrt(car.vx * car.vx + car.vy * car.vy);
-    
-    // REAL DRIFT PHYSICS: Drifting is about oversteer and slip angle
-    // The car rotates while velocity maintains direction, creating sideways slide
-    const updatedSpeed = Math.sqrt(car.vx * car.vx + car.vy * car.vy);
-    const isTurning = game.keys.a || game.keys.d;
-    const isDrifting = game.keys.space && isTurning && updatedSpeed > 0.5;
-    
-    if (updatedSpeed > 0.01) {
-        const currentVx = car.vx / updatedSpeed;
-        const currentVy = car.vy / updatedSpeed;
-        
-        // Determine traction - this controls how quickly velocity aligns with car direction
-        let currentTraction = car.traction;
-        
-        if (game.keys.space) {
-            if (isDrifting) {
-                // When drifting: very low traction allows velocity to maintain direction
-                // while car rotates, creating the slip angle (sideways slide)
-                // Speed-dependent: faster = less traction = more dramatic drift
-                const speedFactor = Math.min(updatedSpeed / car.maxSpeed, 1.0);
-                currentTraction = 0.02 * (1 - speedFactor * 0.5); // 0.01 to 0.02 based on speed
-            } else {
-                // Handbrake but not turning - still low traction
-                currentTraction = 0.08;
-                // Apply some deceleration
-                car.vx *= 0.995;
-                car.vy *= 0.995;
-            }
-        }
-        
-        // Gradually align velocity with desired direction (traction effect)
-        // Low traction = velocity maintains direction while car rotates = drift
-        const newVx = (currentVx * (1 - currentTraction) + desiredVx * currentTraction);
-        const newVy = (currentVy * (1 - currentTraction) + desiredVy * currentTraction);
-        
-        // Normalize and scale by current speed
-        const newSpeed = Math.sqrt(newVx * newVx + newVy * newVy);
-        if (newSpeed > 0.01) {
-            car.vx = (newVx / newSpeed) * updatedSpeed;
-            car.vy = (newVy / newSpeed) * updatedSpeed;
-        }
-    }
-    
-    // Apply friction - maintain speed during drift
-    const friction = game.keys.space && isDrifting ? 0.99 : (game.keys.space ? 0.97 : 0.995);
-    car.vx *= friction;
-    car.vy *= friction;
-    
-    // Stop very small velocities
-    if (Math.abs(car.vx) < 0.05) car.vx = 0;
-    if (Math.abs(car.vy) < 0.05) car.vy = 0;
-    
-    // Clamp velocity to max speed (different for forward vs reverse)
-    const finalSpeed = Math.sqrt(car.vx * car.vx + car.vy * car.vy);
-    // Determine if moving forward or backward relative to car direction
-    const forwardDot = (car.vx * forwardVx + car.vy * forwardVy);
-    const effectiveMaxSpeed = forwardDot < 0 ? car.maxReverseSpeed : car.maxSpeed;
-    
-    if (finalSpeed > effectiveMaxSpeed) {
-        car.vx = (car.vx / finalSpeed) * effectiveMaxSpeed;
-        car.vy = (car.vy / finalSpeed) * effectiveMaxSpeed;
-    }
-    
-    // Apply natural deceleration when not accelerating
-    if (!game.keys.w && !game.keys.s) {
-        const speed = Math.sqrt(car.vx * car.vx + car.vy * car.vy);
-        if (speed > 0.01) {
-            // Use a more gradual deceleration that's proportional to speed
-            // This creates a more realistic coasting effect
-            const decelFactor = 1 - (car.deceleration / Math.max(speed, 0.5));
-            car.vx *= Math.max(0.95, decelFactor); // Minimum 95% retention per frame
-            car.vy *= Math.max(0.95, decelFactor);
-        }
-    }
-    
-    // Update car.speed for display/other uses (based on actual velocity)
-    car.speed = Math.sqrt(car.vx * car.vx + car.vy * car.vy);
-    
-    // Move car based on velocity (world coordinates)
-    if (Math.abs(car.vx) > 0.01 || Math.abs(car.vy) > 0.01) {
-        const newX = car.x + car.vx;
-        const newY = car.y + car.vy;
-        
-        // Check collision with houses before moving
-        let canMove = true;
-        const tempCar = { ...car, x: newX, y: newY };
-        
-        for (const house of game.town.houses) {
-            if (checkCarHouseCollision(tempCar, house)) {
-                canMove = false;
-                // Handle collision with current position
-                handleCarHouseCollision(car, house);
-                // Bounce off house (reverse velocity)
-                car.vx *= -0.5;
-                car.vy *= -0.5;
-                break;
-            }
-        }
-        
-        // Only move if no collision
-        if (canMove) {
-            car.x = newX;
-            car.y = newY;
-        }
-    }
+    const { x: oldX, y: oldY, angle: oldAngle } = car;
+    updateHandling(car, game.keys);
+    moveCar(car);
+    freeStuckCar(car, game.keys);
     
     // Keep car within world bounds
     car.x = Math.max(car.width / 2, Math.min(WORLD_WIDTH - car.width / 2, car.x));
     car.y = Math.max(car.height / 2, Math.min(WORLD_HEIGHT - car.height / 2, car.y));
-    
-    // Check collisions with houses (in case car is already inside one)
-    game.town.houses.forEach(house => {
-        handleCarHouseCollision(car, house);
-    });
     
     // Update camera
     updateCamera();
@@ -1851,6 +1545,13 @@ function update() {
     game.barrels.forEach(barrel => {
         handleCarBarrelCollision(car, barrel);
     });
+    
+    // A barrel can push the car back into a house, so undo the move if that happened
+    if (findObstacle(car, car.x, car.y)) {
+        car.x = oldX;
+        car.y = oldY;
+        car.angle = oldAngle;
+    }
 }
 
 // Draw game over screen
@@ -1932,6 +1633,9 @@ function drawStartScreen() {
     ctx.textBaseline = 'middle';
     ctx.fillText('CAR GAME', canvas.width / 2, canvas.height / 2 - 100);
     
+    ctx.font = '24px Arial';
+    ctx.fillText(`Start: ${game.start.name}`, canvas.width / 2, canvas.height / 2 - 50, canvas.width - 40);
+    
     // Instructions
     ctx.font = 'bold 32px Arial';
     ctx.fillText('Press R to Start', canvas.width / 2, canvas.height / 2);
@@ -1944,11 +1648,43 @@ function drawStartScreen() {
     ctx.fillText('Pass through all checkpoints to win', canvas.width / 2, canvas.height / 2 + 120);
 }
 
+// Run as many game steps as fit in the elapsed time, returns how far we are into the next one (0-1)
+let unusedTime = 0;
+function runSteps(elapsed) {
+    unusedTime += Math.min(elapsed, 100); // Don't race through a pause, like a hidden tab
+    while (unusedTime >= STEP_MS) {
+        unusedTime -= STEP_MS;
+        game.previous = {
+            x: game.car.x, y: game.car.y, angle: game.car.angle,
+            cameraX: game.camera.x, cameraY: game.camera.y
+        };
+        update();
+    }
+    return unusedTime / STEP_MS;
+}
+
 // Main game loop
-function gameLoop() {
+let lastFrameTime = null;
+function gameLoop(time) {
     if (!ctx || !canvas) {
         requestAnimationFrame(gameLoop);
         return;
+    }
+    
+    // Update game state
+    const progress = runSteps(time - (lastFrameTime ?? time));
+    lastFrameTime = time;
+    
+    // Draw the car and camera between the last two steps, then put the real values back
+    const { x, y, angle } = game.car;
+    const { x: cameraX, y: cameraY } = game.camera;
+    if (game.previous) {
+        const blend = (from, to) => from + (to - from) * progress;
+        game.car.x = blend(game.previous.x, x);
+        game.car.y = blend(game.previous.y, y);
+        game.car.angle = blend(game.previous.angle, angle);
+        game.camera.x = blend(game.previous.cameraX, cameraX);
+        game.camera.y = blend(game.previous.cameraY, cameraY);
     }
     
     // Clear canvas
@@ -1964,9 +1700,6 @@ function gameLoop() {
     if (game.checkpoints.length > 0 && game.currentCheckpointIndex < game.checkpoints.length) {
         drawCheckpoint(game.checkpoints[game.currentCheckpointIndex]);
     }
-    
-    // Update game state
-    update();
     
     // Draw car (if not game over or won)
     if (!game.gameOver && !game.gameWon) {
@@ -1999,6 +1732,9 @@ function gameLoop() {
         }
     }
     
+    Object.assign(game.car, { x, y, angle });
+    Object.assign(game.camera, { x: cameraX, y: cameraY });
+    
     // Request next frame
     requestAnimationFrame(gameLoop);
 }
@@ -2007,20 +1743,7 @@ function gameLoop() {
 function restartGame() {
     if (!canvas) return;
     
-    game.car.x = WORLD_WIDTH / 2;
-    game.car.y = WORLD_HEIGHT / 2;
-    game.car.angle = 0;
-    game.car.speed = 0;
-    game.car.vx = 0;
-    game.car.vy = 0;
-    
-    // Ensure car doesn't spawn in a house - push it out if needed
-    game.town.houses.forEach(house => {
-        handleCarHouseCollision(game.car, house);
-    });
-    
-    game.camera.x = game.car.x - canvas.width / 2;
-    game.camera.y = game.car.y - canvas.height / 2;
+    placeCarAtStart();
     game.gameOver = false;
     game.gameOverTime = null;
     game.gameWon = false;
@@ -2029,8 +1752,8 @@ function restartGame() {
     game.currentCheckpointIndex = 0;
     game.explosions = [];
     game.startTime = null;
-    initBarrels();
     initCheckpoints();
+    initBarrels();
 }
 
 // Start/Restart on R key
@@ -2064,20 +1787,21 @@ function initGame() {
     resizeCanvas();
     window.addEventListener('resize', resizeCanvas);
     
-    // Generate town layout
-    generateTown();
+    // Load the map and pick a start
+    loadTown();
+    placeCarAtStart();
     
-    // Initialize barrels after canvas is sized
+    // Initialize checkpoints, then barrels along the way
+    initCheckpoints();
     initBarrels();
     
-    // Initialize checkpoints
-    initCheckpoints();
+    setupAddressSearch();
     
     // Don't start timer yet - wait for player to press R
     game.startTime = null;
     game.gameStarted = false;
     
     // Start game loop
-    gameLoop();
+    requestAnimationFrame(gameLoop);
 }
 
